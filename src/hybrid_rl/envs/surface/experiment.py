@@ -72,7 +72,7 @@ logger = logging.getLogger(__name__)
 
 _ADAPTIVE_MIN_DIST = 10.0
 _ADAPTIVE_MAX_DIST = 120.0
-_ADAPTIVE_LOG_INTERVAL = 100
+_ADAPTIVE_LOG_INTERVAL = 50
 _SAC_WARMUP_STEPS = 5000
 _BC_NUM_EPOCHS = 200
 # _EVAL_EPSILON = 0.02
@@ -2458,7 +2458,7 @@ class RLGoalApproachExperiment:
         # ═══ Sleep trails collection ═══
         _MAX_SUCCESS_TRAILS_PER_LEVEL = 1000
         _MAX_FAILURE_TRAILS_PER_LEVEL = 200
-        _SLEEP_TRAILS_SAVE_EVERY = 100  # save periodically
+        _SLEEP_TRAILS_SAVE_EVERY = 50  # save periodically
 
         # ═══ Sleep-Q normalization data (NEW) ═══
         _SLEEP_Q_SAVE_EVERY = _SLEEP_TRAILS_SAVE_EVERY
@@ -2508,7 +2508,7 @@ class RLGoalApproachExperiment:
         adaptive_cfg = {
             **self.rl_config,
             "mode": "adaptive",
-            "unfreeze_normalization": True,
+            "unfreeze_normalization": False,
             "warmup_episodes": 0,
         }
         adaptive_max_steps = self.rl_config.get(
@@ -2586,7 +2586,10 @@ class RLGoalApproachExperiment:
             online_sac_update_steps=40,
             enable_online_sac_updates=False,
             enable_offline_sac_retrain=False,
-            force_heuristic=force_heuristic
+            force_heuristic=force_heuristic,
+            q_load_dir=q_load_dir,
+            data_dir=self.data_dir,
+            all_config=self.config,
         )
         manager.sac_trainer = sac_trainer
 
@@ -2993,7 +2996,7 @@ class RLGoalApproachExperiment:
                     )
                     all_steps = len(last_transitions)
                     ratio = heur_steps / max(all_steps, 1)
-                    if ratio >= 0.50 and all_steps < 100:
+                    if all_steps < 100:
                         sleep_success_trails[adaptive_level].append(last_transitions)
 
                     if len(sleep_success_trails[adaptive_level]) > _MAX_SUCCESS_TRAILS_PER_LEVEL:
@@ -3810,307 +3813,14 @@ class RLGoalApproachExperiment:
         success_threshold = sleep_cfg.get("success_threshold", 0.80)
         min_success_trails = sleep_cfg.get("min_success_trails", 100)
 
-        def _cap_list(lst, cap: int):
-            if len(lst) > cap:
-                return lst[-cap:]
-            return lst
-
-        def _to_np(states_list):
-            if not states_list:
-                return None
-            return np.asarray(states_list, dtype=np.float32)
-
-        def _compute_mean_std(states_arr: np.ndarray, min_std: float = 1e-4):
-            mean = states_arr.mean(axis=0)
-            std = states_arr.std(axis=0)
-            std = np.maximum(std, min_std)
-            return mean, std
-        
-        def _sample_mix(current_list, replay_list, current_ratio: float, replay_cap: int | None = None, rng=None):
-            current_list = list(current_list) if current_list else []
-            replay_list = list(replay_list) if replay_list else []
-            if rng is None:
-                rng = np.random
-
-            C = len(current_list)
-            if C == 0:
-                return []
-
-            r = float(current_ratio)
-            r = min(max(r, 1e-6), 1.0)
-
-            # desired replay count to achieve ratio r given we take all current
-            if r >= 1.0:
-                desired_R = 0
-            else:
-                desired_R = int(round(C * (1.0 - r) / r))
-
-            if replay_cap is not None:
-                desired_R = min(desired_R, int(replay_cap))
-
-            desired_R = min(desired_R, len(replay_list))
-
-            if desired_R == len(replay_list):
-                rep = replay_list
-            else:
-                idx = rng.choice(len(replay_list), desired_R, replace=False)
-                rep = [replay_list[i] for i in idx]
-
-            return current_list + rep
-
-        def _sample_mix_old(current_list, replay_list, total: int, current_ratio: float):
-            """Return list of states (python list), sampled from current/replay."""
-            current_list = list(current_list) if current_list else []
-            replay_list = list(replay_list) if replay_list else []
-            if total <= 0:
-                return []
-
-            n_cur = int(total * current_ratio)
-            n_rep = total - n_cur
-
-            if len(current_list) <= n_cur:
-                cur = current_list
-            else:
-                idx = np.random.choice(len(current_list), n_cur, replace=False)
-                cur = [current_list[i] for i in idx]
-
-            if len(replay_list) <= n_rep:
-                rep = replay_list
-            else:
-                idx = np.random.choice(len(replay_list), n_rep, replace=False)
-                rep = [replay_list[i] for i in idx]
-
-            return cur + rep
-
         mesh_name = self.adaptive_mesh
         log_dir = self.data_dir / f"adaptive_logs_{mesh_name}"
         trails_path = log_dir / "sleep_trails.pkl"
 
-        # ═══ Load sleep-Q norm data ═══
-        _run_sleep_Q = True
-        if not _run_sleep_Q:
-            logger.warning("Q sleep option skipped")
-        else:
-        
-            q_norm_path = log_dir / "sleep_q_norm.pkl"
-            sleep_q_norm = None
-            if q_norm_path.exists():
-                with q_norm_path.open("rb") as f:
-                    sleep_q_norm = pickle.load(f)
-                logger.info("Sleep Q-norm: loaded %s", q_norm_path)
-                for lvl, d in sleep_q_norm["by_level"].items():
-                    logger.info(
-                        "sleep_q_norm L%d: start=%d sample_free=%d sample_surface=%d sample_bypass=%d episodes=%d",
-                        lvl,
-                        len(d["start"]["states"]),
-                        len(d["sample"]["free"]),
-                        len(d["sample"]["surface"]),
-                        len(d["sample"]["bypass"]),
-                        d["counts"]["episodes"],
-                    )
-            else:
-                logger.info("Sleep Q-norm: no file at %s (skip Q-norm)", q_norm_path)
-
-            # ═══════════════════════════════════════
-            # Sleep Q-norm decision (NEW)
-            # ═══════════════════════════════════════
-            sleep_cfg = self.config.get("sleep_config", {})
-            qnorm_cfg = sleep_cfg.get("sleep_q_norm", {})
-            qnorm_enabled = bool(qnorm_cfg.get("enabled", True))
-
-            do_qnorm = False
-            qnorm_levels = []
-
-            if qnorm_enabled and sleep_q_norm is not None:
-                min_start_states = int(qnorm_cfg.get("min_start_states", 500))
-                prox_thr = float(qnorm_cfg.get("prox_median_threshold", 0.15))
-
-                by_level = sleep_q_norm.get("by_level", {})
-                for lvl, data in by_level.items():
-                    start_prox = data.get("start", {}).get("prox", [])
-                    start_states = data.get("start", {}).get("states", [])
-                    if len(start_states) < min_start_states:
-                        continue
-                    if start_prox:
-                        med_prox = float(np.median(start_prox))
-                    else:
-                        med_prox = 0.0
-
-                    if med_prox < prox_thr:
-                        qnorm_levels.append(int(lvl))
-
-                if qnorm_levels:
-                    do_qnorm = True
-                    logger.info(
-                        "Sleep Q-norm: will run for levels=%s (low start prox)",
-                        qnorm_levels,
-                    )
-                else:
-                    logger.info("Sleep Q-norm: skip (start prox OK / not enough data)")
-            else:
-                logger.info("Sleep Q-norm: disabled or no data")
-
-            # ═══════════════════════════════════════
-            # Sleep Q-norm consolidation (NEW)
-            # ═══════════════════════════════════════
-            if do_qnorm:
-                # 1) Load controller (Q-store) for rebuilding
-                # Prefer adaptive_q if exists, else training q dir
-                q_dir = str(self.runs_dir / f"adaptive_q_seed_{self.train_seeds[0]}")
-                if not (Path(q_dir) / "config.json").exists():
-                    # fallback: use training q dir if you have it
-                    q_dir = str(self._q_model_dir(self.train_seeds[0]))
-
-                controller = RLGoalApproachController.load(
-                    q_dir,
-                    agent_id=f"{mesh_name}_sleep_qnorm",
-                    config={**self.rl_config, "mode": "adaptive"},
-                )
-
-                # 2) Build per-level state pools (current mesh only)
-                # We'll mix: (start_states oversampled) + sample_states
-                current_mesh_ratio = float(qnorm_cfg.get("current_mesh_ratio", 0.7))
-                start_oversample = int(qnorm_cfg.get("start_oversample", 3))
-                max_total = int(qnorm_cfg.get("max_states_total", 50000))
-
-                by_level = sleep_q_norm.get("by_level", {})
-
-                # We'll rebuild all stores using data from selected levels only
-                # If you want all levels, replace qnorm_levels with by_level.keys()
-                use_levels = qnorm_levels
-
-                # Accumulators per store
-                cur_free = []
-                cur_surface = []
-                cur_bypass = []
-
-                for lvl in use_levels:
-                    lvl_data = by_level.get(lvl, {})
-                    start_states = lvl_data.get("start", {}).get("states", [])
-                    sample = lvl_data.get("sample", {})
-
-                    # oversample start states to emphasize early-episode proximity
-                    if start_states:
-                        for _ in range(max(1, start_oversample)):
-                            # classify by on_object + same_side in state
-                            for s in start_states:
-                                on_obj = float(s[11]) > 0.5
-                                ss = bool(float(s[27]) > 0.5) if len(s) > 27 else True
-                                if not on_obj:
-                                    cur_free.append(s)
-                                else:
-                                    if ss:
-                                        cur_surface.append(s)
-                                    else:
-                                        cur_bypass.append(s)
-
-                    # add sparse samples already split
-                    cur_free.extend(sample.get("free", []))
-                    cur_surface.extend(sample.get("surface", []))
-                    cur_bypass.extend(sample.get("bypass", []))
-
-                # cap current pools
-                cur_free = _cap_list(cur_free, max_total)
-                cur_surface = _cap_list(cur_surface, max_total)
-                cur_bypass = _cap_list(cur_bypass, max_total)
-
-                # 3) Replay pool from primitive-trained Q-stores (base model)
-                rep_free, rep_surface, rep_bypass = [], [], []
-                try:
-                    from .hnsw_state_store import HNSWStateStore
-
-                    base_q_dir = str(self._q_model_dir(self.train_seeds[0]))
-                    logger.info("Sleep Q-norm: loading replay states from base Q-dir: %s", base_q_dir)
-
-                    # Load free store
-                    base_free = HNSWStateStore.load_with_index(
-                        os.path.join(base_q_dir, "q_store_free"),
-                        extra_cfg={**self.rl_config, "feature_weights": self.rl_config.get("feature_weights_free", None)},
-                        name="free_replay",
-                    )
-                    rep_free = [p.raw_state.astype(np.float32, copy=False) for p in base_free.points.values()]
-
-                    # Load surface store
-                    base_surface = HNSWStateStore.load_with_index(
-                        os.path.join(base_q_dir, "q_store_surface"),
-                        extra_cfg={**self.rl_config, "feature_weights": self.rl_config.get("feature_weights_surface", None)},
-                        name="surface_replay",
-                    )
-                    rep_surface = [p.raw_state.astype(np.float32, copy=False) for p in base_surface.points.values()]
-
-                    # Load bypass store if exists
-                    bypass_path = os.path.join(base_q_dir, "q_store_surface_bypass")
-                    if Path(bypass_path + ".npz").exists():
-                        base_bypass = HNSWStateStore.load_with_index(
-                            bypass_path,
-                            extra_cfg={**self.rl_config, "feature_weights": self.rl_config.get("feature_weights_bypass", None)},
-                            name="bypass_replay",
-                        )
-                        rep_bypass = [p.raw_state.astype(np.float32, copy=False) for p in base_bypass.points.values()]
-                    else:
-                        rep_bypass = []
-
-                    # Cap replay sizes (avoid huge memory)
-                    replay_cap = int(qnorm_cfg.get("replay_per_store", max_total))
-                    if len(rep_free) > replay_cap:
-                        idx = np.random.choice(len(rep_free), replay_cap, replace=False)
-                        rep_free = [rep_free[i] for i in idx]
-                    if len(rep_surface) > replay_cap:
-                        idx = np.random.choice(len(rep_surface), replay_cap, replace=False)
-                        rep_surface = [rep_surface[i] for i in idx]
-                    if len(rep_bypass) > replay_cap:
-                        idx = np.random.choice(len(rep_bypass), replay_cap, replace=False)
-                        rep_bypass = [rep_bypass[i] for i in idx]
-
-                    logger.info(
-                        "Sleep Q-norm: replay states loaded: free=%d, surface=%d, bypass=%d",
-                        len(rep_free), len(rep_surface), len(rep_bypass),
-                    )
-
-                except Exception as exc:
-                    logger.warning("Sleep Q-norm: could not load replay states: %s", exc)
-                    rep_free, rep_surface, rep_bypass = [], [], []
-
-                # 4) Sample mixed pools
-                #mix_free = _sample_mix(cur_free, rep_free, current_mesh_ratio)
-                mix_surface = _sample_mix(cur_surface, rep_surface, current_mesh_ratio)
-                #mix_bypass = _sample_mix(cur_bypass, rep_bypass, current_mesh_ratio)
-
-                # 5) Recompute mean/std + rebuild index for each store
-                def _apply_norm_and_rebuild(store, states_list, store_label: str):
-                    if not states_list:
-                        logger.warning("Sleep Q-norm: no states for %s, skip", store_label)
-                        return
-
-                    arr = _to_np(states_list)
-                    mean, std = _compute_mean_std(arr, min_std=store.norm_min_std)
-
-                    store._state_mean = mean
-                    store._state_std = std
-
-                    store._norm_frozen = True
-                    store._freeze_done = True
-
-                    # Rebuild index with new normalization
-                    store._rebuild_index_with_renorm()
-
-                    logger.info(
-                        "Sleep Q-norm rebuilt %s: n_states=%d, mean_std_ok",
-                        store_label, len(states_list),
-                    )
-
-                # _apply_norm_and_rebuild(controller.q_store_free, mix_free, "free")
-                _apply_norm_and_rebuild(controller.q_store_surface, mix_surface, "surface")
-                # _apply_norm_and_rebuild(controller.q_store_surface_bypass, mix_bypass, "surface_bypass")
-
-                # 6) Save controller back
-                controller.save(q_dir)
-                logger.info("Sleep Q-norm: controller saved to %s", q_dir)
-
         ############################################
         # ═══ Load sleep-SAC ═══
         ###########################################
-        _run_sleep_sac_complete = False
+        _run_sleep_sac_complete = True
         if _run_sleep_sac_complete:
             
             logger.warning("Start SAC sleep option _run_sleep_sac_complete")

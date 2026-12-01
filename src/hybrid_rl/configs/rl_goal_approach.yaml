@@ -15,11 +15,11 @@ do_ycb_eval: false
 train_seeds: [10]
 eval_seeds: [20]
 sac_seed: 30
-sac_eval_seeds: [20]
+sac_eval_seeds: [50]
 adapt_seed: 40
 
 promote_threshold: 0.7
-promote_window: 200
+promote_window: 100
 
 curriculum_levels:
   - [10.0, 60.0]    # L0: same_side, no path_blocked
@@ -387,7 +387,7 @@ sac_config:
   buffer_capacity: 1000000
   bc_reserve_fraction: 0.20
   max_steps_per_goal: 500
-  eval_interval: 100
+  eval_interval: 500
   eval_episodes: 50
   use_strategic_override: false
   use_cql: true
@@ -423,7 +423,7 @@ sac_eval_episodes_per_level: 100
 
 ##################### adaptive ############
 adaptive_mesh: vase
-adaptive_episodes: 1000
+adaptive_episodes: 350
 #############################################
 
 offline_check_window: 100
@@ -483,9 +483,9 @@ sleep_config:
 
   sleep_q_norm:
     enabled: true
-    min_start_states: 250
-    prox_median_threshold: 0.15
-    current_mesh_ratio: 0.7      # доля текущего меша в смеси
+    min_start_states: 200
+    prox_median_threshold: 0.12
+    current_mesh_ratio: 0.3      # доля текущего меша в смеси
     start_oversample: 1          # насколько сильнее весим стартовые состояния
     max_states_total: 50000      # сколько states использовать на нормализацию
 

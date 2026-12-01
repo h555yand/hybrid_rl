@@ -7016,6 +7016,7 @@ class RLGoalApproachController:
                     beta = 0
                     max_next_q = 0
                     prox_gate = 0
+                    conf_overall = 1
                 else:
                     next_q, next_conf = next_store.get_q_values_with_confidence(state)
                     next_q = self.apply_action_mask(next_q, state)
@@ -7037,10 +7038,14 @@ class RLGoalApproachController:
 
                     td_target = reward + self.gamma * beta * max_next_q
 
+                    conf_overall = float(next_conf.get("overall", 0.0))
+
                 # check progress for allow_insert
                 eps_prog = float(self.config.get("insert_progress_eps", 0.05))  # мм
 
-                if source == "heuristic":
+                _q_instant_threshold = 0.70
+                conf_overall_level = 1.0
+                if source == "heuristic" or (source == "q_store" and conf_overall >= conf_overall_level):
                     allow_insert = (progress > eps_prog) and (collision is None)
                     allow_update = True
                 else:

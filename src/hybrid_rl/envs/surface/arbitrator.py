@@ -289,12 +289,12 @@ class Arbitrator:
         self._q_reliable_threshold_free = 0.2
         self._q_mode_active = False          # currently trusting Q for crawl
         self._q_reliable_streak = 0          # consecutive reliable steps
-        self._q_enter_threshold = 0.5       # q_conf needed to enter Q-mode
-        self._q_exit_threshold = 0.3        # q_conf below -> exit Q-mode
-        self._q_streak_to_enter = 2          # need N consecutive steps to enter
+        self._q_enter_threshold = 0.7       # q_conf needed to enter Q-mode
+        self._q_exit_threshold = 0.5        # q_conf below -> exit Q-mode
+        self._q_streak_to_enter = 3          # need N consecutive steps to enter
         self._q_streak_to_exit = 2           # need N consecutive low steps to exit
         self._q_unreliable_streak = 0
-        self._q_instant_threshold = 0.70  # можно 0.85..0.95
+        self._q_instant_threshold = 0.95  # можно 0.85..0.95
 
         self._heur_roundtrip_total = 0
         self._heur_roundtrip_mismatch = 0
@@ -586,12 +586,19 @@ class Arbitrator:
         has_sac = False
         self._level_total_decisions[level] += 1
 
+        # ═══ Get proposals ═══
+        q_action, q_confidence, q_spread, q_recency, q_best_norm, q2_z, q_values, confidence_info = (
+            self._get_q_action(state, current_pose, sensor_data)
+        )
+        q_type = ExperienceExtractor.DISCRETE_TO_PSAC[q_action][0]
+        q_params = self._discrete_to_params(q_action)
+
         # ═══ Force heuristic when stuck ═══
         if self._force_heuristic:
             return *self._decide_heuristic(
                 state, current_pose, sensor_data,
                 "forced_heuristic(mode=force_all)",
-            ), None, None
+            ), q_values, confidence_info
 
         #phase = getattr(self.controller, '_current_phase', 'CRAWL_TO_GOAL')
         #if phase == "DETACH_NEEDED":
@@ -599,13 +606,6 @@ class Arbitrator:
         #        state, current_pose, sensor_data,
         #        "forced_heuristic(phase=DETACH_NEEDED)",
         #    ), None, None
-
-        # ═══ Get proposals ═══
-        q_action, q_confidence, q_spread, q_recency, q_best_norm, q2_z, q_values, confidence_info = (
-            self._get_q_action(state, current_pose, sensor_data)
-        )
-        q_type = ExperienceExtractor.DISCRETE_TO_PSAC[q_action][0]
-        q_params = self._discrete_to_params(q_action)
 
         if has_sac:
             sac_type, sac_params = self._get_sac_action_continuous(state)
