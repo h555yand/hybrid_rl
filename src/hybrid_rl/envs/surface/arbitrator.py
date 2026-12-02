@@ -583,7 +583,7 @@ class Arbitrator:
         self.stats["total_decisions"] += 1
         level = self._current_level
         has_sac = self.sac_actor is not None
-        has_sac = False
+        # has_sac = False
         self._level_total_decisions[level] += 1
 
         # ═══ Get proposals ═══

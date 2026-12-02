@@ -6963,7 +6963,14 @@ class RLGoalApproachController:
             self.strategic_epsilon = old_strat_eps
             self.temperature_override = old_temp
 
-    def update_only(self, current_pose, sensor_data, action_index, source: str = None):
+    def update_only(
+        self,
+        current_pose,
+        sensor_data,
+        action_index,
+        source: str = None,
+        reason_name: str = None,
+    ):
         if self._current_goal is None:
             return None, True, None
 
@@ -7043,9 +7050,12 @@ class RLGoalApproachController:
                 # check progress for allow_insert
                 eps_prog = float(self.config.get("insert_progress_eps", 0.05))  # мм
 
-                _q_instant_threshold = 0.70
+                _q_instant_threshold = 0.95
                 conf_overall_level = 1.0
-                if source == "heuristic" or (source == "q_store" and conf_overall >= conf_overall_level):
+                if (source == "heuristic"
+                or (source == "q_store" and conf_overall >= conf_overall_level)
+                or reason_name == "q_NOT_reliable_sac_proven"
+                ):
                     allow_insert = (progress > eps_prog) and (collision is None)
                     allow_update = True
                 else:

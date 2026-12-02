@@ -2511,9 +2511,7 @@ class RLGoalApproachExperiment:
             "unfreeze_normalization": False,
             "warmup_episodes": 0,
         }
-        adaptive_max_steps = self.rl_config.get(
-            "max_steps_per_goal", 400
-        )
+        adaptive_max_steps = 100
         force_heuristic = False
 
         # ═══ Load controller ═══
@@ -2908,7 +2906,7 @@ class RLGoalApproachExperiment:
                 # Q-store learns from discrete action
                 pose_after = online_env.get_pose()
                 _, done, td_debug = controller.update_only(
-                    pose_after, sensor_after, discrete_idx, source_key
+                    pose_after, sensor_after, discrete_idx, source_key, reason_name
                 )
 
                 # ═══ Action explanations ═══
@@ -3111,27 +3109,6 @@ class RLGoalApproachExperiment:
 
             manager.arbitrator.on_episode_end(success)
 
-            # Curriculum promote
-            if not is_fallback_episode:
-                adaptive_promote_window.append(success)
-            if len(adaptive_promote_window) > self.promote_window:
-                adaptive_promote_window.pop(0)
-            if (
-                len(adaptive_promote_window) == self.promote_window
-                and adaptive_level < len(curriculum_levels) - 1
-            ):
-                promote_rate = (
-                    sum(adaptive_promote_window)
-                    / self.promote_window
-                )
-                if promote_rate >= self.promote_threshold:
-                    adaptive_level += 1
-                    adaptive_promote_window = []
-                    logger.info(
-                        "Promoted to level %d at ep %d (rate=%.3f)",
-                        adaptive_level, episode + 1, promote_rate,
-                    )
-
             # Rolling success rate
             rolling_successes.append(success)
             if len(rolling_successes) > 100:
@@ -3252,6 +3229,27 @@ class RLGoalApproachExperiment:
                     "Adaptive ep %d: rate=%.3f, mode=%s",
                     episode + 1, rolling_rate, stats["mode"],
                 )
+
+            # Curriculum promote
+            if not is_fallback_episode:
+                adaptive_promote_window.append(success)
+            if len(adaptive_promote_window) > self.promote_window:
+                adaptive_promote_window.pop(0)
+            if (
+                len(adaptive_promote_window) == self.promote_window
+                and adaptive_level < len(curriculum_levels) - 1
+            ):
+                promote_rate = (
+                    sum(adaptive_promote_window)
+                    / self.promote_window
+                )
+                if promote_rate >= self.promote_threshold:
+                    adaptive_level += 1
+                    adaptive_promote_window = []
+                    logger.info(
+                        "Promoted to level %d at ep %d (rate=%.3f)",
+                        adaptive_level, episode + 1, promote_rate,
+                    )
 
         # ═══ Final sleep trails save ═══
         self._save_sleep_trails(
