@@ -39,44 +39,44 @@ curriculum_filters:
 # ═══════════════════════════════════════════
 training_stages:
   # ── Phase 1: Primitives ──
-  #- mesh: cube
-  #  episodes: 1000
-  #  epsilon_start: 1.0
-  #  epsilon_min: 0.95
-  #  load_mode: null
-  #  warmup_episodes: 100
-  #  promote_threshold: 0.7
-  #  promote_window: 200
-  #  curriculum_filters:
-  #    - {same_side: true, path_blocked: false}
-  #    - {same_side: true, path_blocked: true}
-  #    - {}
+  - mesh: cube
+    episodes: 1000
+    epsilon_start: 1.0
+    epsilon_min: 0.95
+    load_mode: null
+    warmup_episodes: 100
+    promote_threshold: 0.7
+    promote_window: 200
+    curriculum_filters:
+      - {same_side: true, path_blocked: false}
+      - {same_side: true, path_blocked: true}
+      - {}
 
-  #- mesh: sphere
-  #  episodes: 1000
-  #  epsilon_start: 1.0
-  #  epsilon_min: 0.95
-  #  load_mode: auto
-  #  warmup_episodes: 100
-  #  promote_threshold: 0.7
-  #  promote_window: 200
-  #  curriculum_filters:
-  #    - {same_side: true, path_blocked: false}
-  #    - {same_side: true, path_blocked: true}
-  #    - {}
+  - mesh: sphere
+    episodes: 1000
+    epsilon_start: 1.0
+    epsilon_min: 0.95
+    load_mode: auto
+    warmup_episodes: 100
+    promote_threshold: 0.7
+    promote_window: 200
+    curriculum_filters:
+      - {same_side: true, path_blocked: false}
+      - {same_side: true, path_blocked: true}
+      - {}
 
-  #- mesh: cylinder
-  #  episodes: 1000
-  #  epsilon_start: 1.0
-  #  epsilon_min: 0.95
-  #  load_mode: auto
-  #  warmup_episodes: 100
-  #  promote_threshold: 0.7
-  #  promote_window: 200
-  #  curriculum_filters:
-  #   - {same_side: true, path_blocked: false}
-  #   - {same_side: true, path_blocked: true}
-  #   - {}
+  - mesh: cylinder
+    episodes: 1000
+    epsilon_start: 1.0
+    epsilon_min: 0.95
+    load_mode: auto
+    warmup_episodes: 100
+    promote_threshold: 0.7
+    promote_window: 200
+    curriculum_filters:
+     - {same_side: true, path_blocked: false}
+     - {same_side: true, path_blocked: true}
+     - {}
 
   #- mesh: flat_square
   #  episodes: 500
@@ -169,21 +169,21 @@ training_stages:
 # ═══════════════════════════════════════════
 eval_meshes:
   # Train set — primitives
-  #- mesh: cube
-  #  curriculum_filters:
-  #    - {same_side: true, path_blocked: false}
-  #    - {same_side: true, path_blocked: true}
-  #    - {}
-  #- mesh: sphere
-  #  curriculum_filters:
-  #    - {same_side: true, path_blocked: false}
-  #    - {same_side: true, path_blocked: true}
-  #    - {}
-  #- mesh: cylinder
-  #  curriculum_filters:
-  #    - {same_side: true, path_blocked: false}
-  #    - {same_side: true, path_blocked: true}
-  #    - {}
+  - mesh: cube
+    curriculum_filters:
+      - {same_side: true, path_blocked: false}
+      - {same_side: true, path_blocked: true}
+      - {}
+  - mesh: sphere
+    curriculum_filters:
+      - {same_side: true, path_blocked: false}
+      - {same_side: true, path_blocked: true}
+      - {}
+  - mesh: cylinder
+    curriculum_filters:
+      - {same_side: true, path_blocked: false}
+      - {same_side: true, path_blocked: true}
+      - {}
   #- mesh: flat_square
   #  curriculum_filters:
   #    - {same_side: true, path_blocked: false}
@@ -239,7 +239,7 @@ bc_mesh_weights:
   #flat_square: 0.5   # очень простой, мало нового
   #cone: 1.0
   #thin_cylinder: 0.5
-  vase: 2.0          # hollow навигация — ключевой для cup
+  #vase: 2.0          # hollow навигация — ключевой для cup
   #mug: 2.5           # самый сложный, handle+rim — максимум данных
 
 bc_level_weights:
