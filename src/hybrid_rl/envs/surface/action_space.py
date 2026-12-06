@@ -110,9 +110,9 @@ class ActionSpace:
         self,
         agent_id: str,
         surface_step: float = 3.0,
-        free_step: float = 5.0,
+        free_step: float = 8.0,
         rotation_step: float = 5.0,
-        free_step_small: float = 1.5,
+        free_step_small: float = 2.0,
         rotation_step_big: float = 15.0,
         free_step_backward: float = 2.0,
     ):
