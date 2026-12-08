@@ -283,3 +283,56 @@ class ExperienceExtractor:
             6: "OrientVertical",
             7: "Detach",
         }
+
+    @staticmethod
+    def _format_action_params(action_type: int, action_params: np.ndarray) -> str:
+        """Human-readable action parameters for logging."""
+        if action_type == 0:
+            # MoveTangentially: [sin, cos, distance]
+            sin_a = float(action_params[0])
+            cos_a = float(action_params[1])
+            angle = float(np.degrees(np.arctan2(sin_a, cos_a))) % 360
+            dist = float(np.clip(action_params[2], 0.5, 15.0))
+            return f"angle={angle:.0f}°,step={dist:.1f}mm"
+        elif action_type == 1:
+            # MoveLinear: [distance]
+            dist = float(np.clip(action_params[0], -25.0, 25.0))
+            return f"step={dist:.1f}mm"
+        elif action_type == 2:
+            # Turn (yaw): [sin, cos]
+            sin_a = float(action_params[0])
+            cos_a = float(action_params[1])
+            angle = float(np.degrees(np.arctan2(sin_a, cos_a)))
+            angle = float(np.clip(angle, -45.0, 45.0))
+            return f"yaw={angle:.1f}°"
+        elif action_type == 3:
+            # Look (pitch): [sin, cos]
+            sin_a = float(action_params[0])
+            cos_a = float(action_params[1])
+            angle = float(np.degrees(np.arctan2(sin_a, cos_a)))
+            angle = float(np.clip(angle, -45.0, 45.0))
+            return f"pitch={angle:.1f}°"
+        elif action_type == 4:
+            # Rotate (roll): [sin, cos]
+            sin_a = float(action_params[0])
+            cos_a = float(action_params[1])
+            angle = float(np.degrees(np.arctan2(sin_a, cos_a)))
+            angle = float(np.clip(angle, -45.0, 45.0))
+            return f"roll={angle:.1f}°"
+        elif action_type == 5:
+            # OrientHorizontal: [rotation, left_dist, fwd_dist]
+            return (
+                f"rot={action_params[0]:.1f}°,"
+                f"left={action_params[1]:.1f}mm,"
+                f"fwd={action_params[2]:.1f}mm"
+            )
+        elif action_type == 6:
+            # OrientVertical: [rotation, down_dist, fwd_dist]
+            return (
+                f"rot={action_params[0]:.1f}°,"
+                f"down={action_params[1]:.1f}mm,"
+                f"fwd={action_params[2]:.1f}mm"
+            )
+        elif action_type == 7:
+            return ""
+        return ""
