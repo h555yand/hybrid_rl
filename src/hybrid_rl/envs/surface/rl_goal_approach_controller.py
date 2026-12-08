@@ -5559,7 +5559,7 @@ class RLGoalApproachController:
         # If surface is flat and direct path to goal is blocked, crawling
         # by projected goal direction can oscillate. Instead, crawl to the
         # nearest bbox edge in the face plane.
-        BOX_EDGE_FIX = True
+        BOX_EDGE_FIX = False
         path_blocked = bool(sensor_data.get("path_blocked", False))
         if path_blocked and BOX_EDGE_FIX:
             k1 = float(sensor_data.get("k1", 0.0))
