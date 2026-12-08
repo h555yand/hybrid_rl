@@ -178,8 +178,28 @@ class MeshSurfaceSnapper:
     # ═══════════════════════════════════════════════════
     # Surface normal (replaces get_sensor_data call)
     # ═══════════════════════════════════════════════════
-
     def _get_surface_normal(self, pos, rot_euler):
+        """Get surface normal at nearest surface point.
+        
+        Uses nearest.on_surface instead of ray cast — more robust
+        on curved surfaces and near edges where ray may miss.
+        """
+        closest, dist, face_id = self.mesh.nearest.on_surface([pos])
+        
+        if dist[0] > 15.0:  # too far from surface
+            return None
+        
+        normal = self.mesh.face_normals[face_id[0]].copy()
+        normal /= np.linalg.norm(normal) + 1e-12
+        
+        # Ensure normal points toward agent (away from surface)
+        to_agent = pos - closest[0]
+        if np.dot(normal, to_agent) < 0:
+            normal = -normal
+        
+        return normal
+
+    def _get_surface_normal_ray(self, pos, rot_euler):
         """Get surface normal at point agent is looking at.
 
         Lightweight replacement for LightweightEnv.get_sensor_data()
