@@ -285,7 +285,7 @@ class ExperienceExtractor:
         }
 
     @staticmethod
-    def _format_action_params(action_type: int, action_params: np.ndarray) -> str:
+    def format_action_params(action_type: int, action_params: np.ndarray) -> str:
         """Human-readable action parameters for logging."""
         if action_type == 0:
             # MoveTangentially: [sin, cos, distance]
