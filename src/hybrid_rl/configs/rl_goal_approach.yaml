@@ -3,8 +3,8 @@ seed: 42
 visualise: text
 regenerate_scripts: true
 do_train: false
-do_eval: true
-do_heur_eval: false
+do_eval: false
+do_heur_eval: true
 do_bc_train: false
 do_sac_train: false
 do_sac_eval: false
@@ -214,7 +214,7 @@ eval_meshes:
   # Held-out — hollow
   #- mesh: cup
 
-eval_episodes_per_level: 100
+eval_episodes_per_level: 10
 
 # BC config (not used in Q-only pipeline)
 # ═══ BC data collection ═══
