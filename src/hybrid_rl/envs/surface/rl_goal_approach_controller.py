@@ -5555,6 +5555,75 @@ class RLGoalApproachController:
             return _result
 
         # ═══ Same side ═══
+        # BOX-EDGE FIX: for cubes/boxes when goal is on another face.
+        # If surface is flat and direct path to goal is blocked, crawling
+        # by projected goal direction can oscillate. Instead, crawl to the
+        # nearest bbox edge in the face plane.
+        BOX_EDGE_FIX = True
+        path_blocked = bool(sensor_data.get("path_blocked", False))
+        if path_blocked and BOX_EDGE_FIX:
+            k1 = float(sensor_data.get("k1", 0.0))
+            k2 = float(sensor_data.get("k2", 0.0))
+
+            # Flatness gate: only activate on (almost) planar faces
+            k_flat = float(self.config.get("boxedge_k_flat", 0.01))
+            is_flat_face = (abs(k1) < k_flat and abs(k2) < k_flat)
+
+            center_raw = sensor_data.get("object_center", None)
+            extents_raw = sensor_data.get("object_extents", None)
+
+            if is_flat_face and center_raw is not None and extents_raw is not None:
+                center = np.asarray(center_raw, dtype=float)
+                extents = np.asarray(extents_raw, dtype=float)
+
+                max_e = float(np.max(extents))
+                min_e = float(np.min(extents))
+
+                # Do NOT activate for very thin sheets (flat_square):
+                # prevents breaking thin-object logic.
+                thin_ratio_thr = float(
+                    self.config.get("boxedge_min_thickness_ratio", 0.10)
+                )
+                not_too_thin = (max_e > 1e-6) and ((min_e / max_e) >= thin_ratio_thr)
+
+                if not_too_thin:
+                    bbox_min = center - extents / 2.0
+                    bbox_max = center + extents / 2.0
+
+                    pos = np.asarray(current_pose[:3], dtype=float)
+                    goal = np.asarray(self._current_goal[:3], dtype=float)
+
+                    # Determine face normal axis from current normal n
+                    n_axis = int(np.argmax(np.abs(n)))
+                    plane_axes = [ax for ax in range(3) if ax != n_axis]
+
+                    # Choose plane axis where goal differs more (more decisive)
+                    ax = max(plane_axes, key=lambda a: abs(goal[a] - pos[a]))
+
+                    # Move toward bbox boundary along that axis in goal direction
+                    target = bbox_max[ax] if goal[ax] > pos[ax] else bbox_min[ax]
+                    step_dir = np.zeros(3, dtype=float)
+                    delta = float(target - pos[ax])
+                    if abs(delta) > 1e-6:
+                        step_dir[ax] = float(np.sign(delta))
+
+                    # Fallback: if chosen axis degenerate, use the other plane axis
+                    if abs(step_dir[ax]) < 0.5:
+                        ax2 = plane_axes[0] if plane_axes[1] == ax else plane_axes[1]
+                        target2 = bbox_max[ax2] if goal[ax2] > pos[ax2] else bbox_min[ax2]
+                        delta2 = float(target2 - pos[ax2])
+                        if abs(delta2) > 1e-6:
+                            step_dir = np.zeros(3, dtype=float)
+                            step_dir[ax2] = float(np.sign(delta2))
+
+                    crawl_dir_box = step_dir - np.dot(step_dir, n) * n
+                    crawl_len_box = float(np.linalg.norm(crawl_dir_box))
+                    if crawl_len_box > 1e-8:
+                        self._crawl_edge_debug = (
+                            f"BOXEDGE|ax={ax}|tr={thin_ratio_thr:.2f}"
+                        )
+                        return crawl_dir_box / crawl_len_box
+
         goal_dir = (
             self._current_goal[:3] - current_pose[:3]
         )
