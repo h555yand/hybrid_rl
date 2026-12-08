@@ -179,27 +179,6 @@ class MeshSurfaceSnapper:
     # Surface normal (replaces get_sensor_data call)
     # ═══════════════════════════════════════════════════
     def _get_surface_normal(self, pos, rot_euler):
-        """Get surface normal at nearest surface point.
-        
-        Uses nearest.on_surface instead of ray cast — more robust
-        on curved surfaces and near edges where ray may miss.
-        """
-        closest, dist, face_id = self.mesh.nearest.on_surface([pos])
-        
-        if dist[0] > 15.0:  # too far from surface
-            return None
-        
-        normal = self.mesh.face_normals[face_id[0]].copy()
-        normal /= np.linalg.norm(normal) + 1e-12
-        
-        # Ensure normal points toward agent (away from surface)
-        to_agent = pos - closest[0]
-        if np.dot(normal, to_agent) < 0:
-            normal = -normal
-        
-        return normal
-
-    def _get_surface_normal_ray(self, pos, rot_euler):
         """Get surface normal at point agent is looking at.
 
         Lightweight replacement for LightweightEnv.get_sensor_data()
@@ -618,8 +597,8 @@ class MeshSurfaceSnapper:
     # ═══════════════════════════════════════════════════
     # Validate snap
     # ═══════════════════════════════════════════════════
-
-    def _validate_snap(self, old_pos, old_normal, world_dir, snap, step_size):
+    
+    def _validate_snap_old(self, old_pos, old_normal, world_dir, snap, step_size):
         """Validate snap doesn't pass through walls."""
         if not snap["valid"]:
             return snap
@@ -630,6 +609,62 @@ class MeshSurfaceSnapper:
         new_pos = snap["position"]
 
         # Hollow-flip check
+        if self._is_hollow and self.mesh.is_watertight:
+            inside_old = bool(self.mesh.contains([old_pos])[0])
+            inside_new = bool(self.mesh.contains([new_pos])[0])
+            if inside_old != inside_new:
+                snap["valid"] = False
+                return snap
+
+        # Ray-bundle segment intersection
+        if self._check_through_wall_bundle(
+            old_pos, new_pos, old_normal, eps=0.30, delta=0.40
+        ):
+            # Same-side fallback
+            probe = old_pos + world_dir * step_size + old_normal * 3.0
+            cl, d, f = self.mesh.nearest.on_surface([probe])
+            n_fb = self.mesh.face_normals[f[0]].copy()
+            n_fb /= np.linalg.norm(n_fb) + 1e-12
+
+            if np.dot(n_fb, old_normal) < 0:
+                n_fb = -n_fb
+
+            fallback_pos = cl[0] + n_fb * 2.0
+
+            if (
+                not self._check_through_wall_bundle(
+                    old_pos, fallback_pos, old_normal, eps=0.30, delta=0.40
+                )
+                and np.dot(n_fb, old_normal) > -0.1
+                and d[0] < step_size * 3.0
+            ):
+                snap["position"] = fallback_pos
+                snap["normal"] = n_fb
+            else:
+                snap["valid"] = False
+
+        return snap
+
+    def _validate_snap(self, old_pos, old_normal, world_dir, snap, step_size):
+        if not snap["valid"]:
+            return snap
+
+        if snap.get("edge_traversed", False):
+            return snap
+
+        new_pos = snap["position"]
+        
+        # ═══ NEW: Skip through-wall for small moves on curved surfaces ═══
+        # Tessellation artifacts on cylinders/spheres cause false positives
+        # in ray-bundle check. Safe to skip when move is small and normals
+        # are not opposite (not a real through-wall jump).
+        move_dist = float(np.linalg.norm(new_pos - old_pos))
+        if move_dist < step_size * 2.5:
+            dot_normals = float(np.dot(snap["normal"], old_normal))
+            if dot_normals > -0.3:
+                return snap
+
+        # Hollow-flip check (unchanged)
         if self._is_hollow and self.mesh.is_watertight:
             inside_old = bool(self.mesh.contains([old_pos])[0])
             inside_new = bool(self.mesh.contains([new_pos])[0])
@@ -1051,6 +1086,7 @@ class MeshSurfaceSnapper:
 
             if (
                 dot_away < 0.5
+                and dot_away > -0.3   # ← NEW: reject opposite normals
                 and d_away[0] < step_size * 3.0
             ):
                 candidate_pos = cl_away[0] + n_away * 2.0
