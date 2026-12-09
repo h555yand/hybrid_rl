@@ -250,8 +250,8 @@ class LightweightEnv:
         if hasattr(self, "_current_goal") and self._current_goal is not None:
             on_object = bool(depth < 3.0)
             if on_object:
-                same_side = _is_reachable_by_surface(
-                    self, self.agent_pos, self._current_goal[:3]
+                same_side = self._ensure_snapper().is_reachable_by_surface(
+                    self.agent_pos, self._current_goal[:3]
                 )
             else:
                 same_side = self._same_side_air(

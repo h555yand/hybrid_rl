@@ -62,6 +62,66 @@ class MeshSurfaceSnapper:
     # ═══════════════════════════════════════════════════
     # Public API
     # ═══════════════════════════════════════════════════
+    def is_reachable_by_surface(
+        self,
+        start_pos: np.ndarray,
+        goal_pos: np.ndarray,
+    ) -> bool:
+        """Check if start and goal are on the same side of the object.
+        
+        Same logic as _is_reachable_by_surface in lightweight_env.py,
+        but uses snapper's mesh and parameters.
+        """
+        if not self._is_hollow:
+            extents = self.mesh.bounds[1] - self.mesh.bounds[0]
+            min_extent = float(np.min(extents))
+            max_extent = float(np.max(extents))
+            
+            if min_extent < max_extent * 0.15:
+                thin_axis = int(np.argmin(extents))
+                center_val = float(self.mesh.centroid[thin_axis])
+                start_side = start_pos[thin_axis] > center_val
+                goal_side = goal_pos[thin_axis] > center_val
+                return start_side == goal_side
+            
+            return True
+        
+        center = self._mesh_centroid
+        h = self.height_axis
+        up = self.up_direction
+        FAR_THRESHOLD = 10.0
+        
+        _, start_dist, start_face = self.mesh.nearest.on_surface([start_pos])
+        _, goal_dist, goal_face = self.mesh.nearest.on_surface([goal_pos])
+        
+        start_normal = self.mesh.face_normals[start_face[0]]
+        goal_normal = self.mesh.face_normals[goal_face[0]]
+        
+        start_n = start_normal.copy()
+        start_n[h] = 0.0
+        goal_n = goal_normal.copy()
+        goal_n[h] = 0.0
+        
+        start_from_center = start_pos - center
+        start_from_center[h] = 0.0
+        goal_from_center = goal_pos - center
+        goal_from_center[h] = 0.0
+        
+        if start_dist[0] > FAR_THRESHOLD:
+            start_outward = True
+        elif np.linalg.norm(start_n) >= 0.3:
+            start_outward = np.dot(start_n, start_from_center) > 0
+        else:
+            start_outward = np.dot(start_normal, up) < 0
+        
+        if goal_dist[0] > FAR_THRESHOLD:
+            goal_outward = True
+        elif np.linalg.norm(goal_n) >= 0.3:
+            goal_outward = np.dot(goal_n, goal_from_center) > 0
+        else:
+            goal_outward = np.dot(goal_normal, up) < 0
+        
+        return start_outward == goal_outward
 
     def move_tangentially(
         self,
