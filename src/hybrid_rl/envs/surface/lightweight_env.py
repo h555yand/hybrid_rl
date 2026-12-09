@@ -1496,8 +1496,20 @@ def is_on_same_cube_side(pos_a, pos_b, cube_side=42.0, atol=1e-5):
                 return True
     return False
 
-
 def _is_reachable_by_surface(
+    env: LightweightEnv,
+    start_pos: np.ndarray,
+    goal_pos: np.ndarray,
+) -> bool:
+    """Check if start and goal are on the same side of the object.
+    
+    Delegates to MeshSurfaceSnapper.is_reachable_by_surface.
+    This wrapper preserves backward compatibility for all callers.
+    """
+    snapper = env._ensure_snapper()
+    return snapper.is_reachable_by_surface(start_pos, goal_pos)
+
+def _is_reachable_by_surface_old(
     env: LightweightEnv,
     start_pos: np.ndarray,
     goal_pos: np.ndarray,
