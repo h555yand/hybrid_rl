@@ -12,14 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Единый surface-follow модуль.
+""" Unified surface-follow module.
 
-Инкапсулирует всю логику tangential move + snap + edge traversal + hollow,
-перенесённую 1:1 из LightweightEnv. Работает в CAD frame (mm).
+Encapsulates all logic for tangential moves, snapping, edge traversal, and hollowing—ported 1:1 from LightweightEnv. 
+Operates within the CAD frame (in mm).
 
-Используется как единый источник истины для:
+Serves as the single source of truth for:
 - LightweightEnv._move_tangentially (wrapper)
-- MuJoCoEnvAdapter._do_move_tangentially (wrapper с CAD↔MJ конвертацией)
+- MuJoCoEnvAdapter._do_move_tangentially (wrapper, including CAD↔MJ coordinate conversion)
 """
 from __future__ import annotations
 
@@ -658,53 +658,6 @@ class MeshSurfaceSnapper:
     # Validate snap
     # ═══════════════════════════════════════════════════
     
-    def _validate_snap_old(self, old_pos, old_normal, world_dir, snap, step_size):
-        """Validate snap doesn't pass through walls."""
-        if not snap["valid"]:
-            return snap
-
-        if snap.get("edge_traversed", False):
-            return snap
-
-        new_pos = snap["position"]
-
-        # Hollow-flip check
-        if self._is_hollow and self.mesh.is_watertight:
-            inside_old = bool(self.mesh.contains([old_pos])[0])
-            inside_new = bool(self.mesh.contains([new_pos])[0])
-            if inside_old != inside_new:
-                snap["valid"] = False
-                return snap
-
-        # Ray-bundle segment intersection
-        if self._check_through_wall_bundle(
-            old_pos, new_pos, old_normal, eps=0.30, delta=0.40
-        ):
-            # Same-side fallback
-            probe = old_pos + world_dir * step_size + old_normal * 3.0
-            cl, d, f = self.mesh.nearest.on_surface([probe])
-            n_fb = self.mesh.face_normals[f[0]].copy()
-            n_fb /= np.linalg.norm(n_fb) + 1e-12
-
-            if np.dot(n_fb, old_normal) < 0:
-                n_fb = -n_fb
-
-            fallback_pos = cl[0] + n_fb * 2.0
-
-            if (
-                not self._check_through_wall_bundle(
-                    old_pos, fallback_pos, old_normal, eps=0.30, delta=0.40
-                )
-                and np.dot(n_fb, old_normal) > -0.1
-                and d[0] < step_size * 3.0
-            ):
-                snap["position"] = fallback_pos
-                snap["normal"] = n_fb
-            else:
-                snap["valid"] = False
-
-        return snap
-
     def _validate_snap(self, old_pos, old_normal, world_dir, snap, step_size):
         if not snap["valid"]:
             return snap

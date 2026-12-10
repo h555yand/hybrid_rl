@@ -412,7 +412,7 @@ class RLGoalApproachController:
             else True
         )
 
-        is_hollow = bool(sensor_data.get("is_hollow", False))  # NEW
+        is_hollow = bool(sensor_data.get("is_hollow", False))
 
         if is_hollow and path_blocked and (not same_side):
             return self.q_store_surface_bypass
@@ -681,86 +681,6 @@ class RLGoalApproachController:
 
         return base
 
-    def get_state_debug_info_old(
-        self,
-        state: np.ndarray,
-        current_pose: np.ndarray,
-        sensor_data: Dict[str, Any],
-    ) -> str:
-        """Build debug prefix string for logging (no action selection).
-
-        Used by adaptive loop where action is chosen by Arbitrator,
-        but we still want phase/sensor context in logs.
-
-        Args:
-            state: Current state vector.
-            current_pose: Agent pose.
-            sensor_data: Current sensor readings.
-
-        Returns:
-            Debug string like "[phase=CRAWL_TO_GOAL|ss=1|pb=0|...]"
-        """
-        phase, subgoal_dir, phase_desc = self._determine_phase(
-            state, sensor_data, current_pose
-        )
-        self._current_phase = phase
-        self._current_subgoal_dir = subgoal_dir
-
-        same_side = sensor_data.get("same_side", True)
-        path_blocked = sensor_data.get("path_blocked", False)
-        depth = sensor_data.get("depth", 100.0)
-        alignment = float(state[12])
-        eff = self._compute_movement_efficiency(window=20)
-
-        normal_str = ""
-        pn = sensor_data.get("point_normal")
-        if pn is not None:
-            normal_str = f"|n=[{pn[0]:.2f},{pn[1]:.2f},{pn[2]:.2f}]"
-
-        pos_str = (
-            f"|pos=[{current_pose[0]:.1f},"
-            f"{current_pose[1]:.1f},"
-            f"{current_pose[2]:.1f}]"
-        )
-
-        subgoal_str = ""
-        if subgoal_dir is not None:
-            subgoal_str = (
-                f"|sd=[{subgoal_dir[0]:.2f},"
-                f"{subgoal_dir[1]:.2f},"
-                f"{subgoal_dir[2]:.2f}]"
-            )
-
-        fly_debug_str = ""
-        if phase == "FLY_TO_EDGE":
-            if hasattr(self, '_fly_edge_debug') and self._fly_edge_debug:
-                fly_debug_str = f"|fly={self._fly_edge_debug}"
-            if hasattr(self, '_cross_side_debug') and self._cross_side_debug:
-                fly_debug_str += f"|cs={self._cross_side_debug}"
-                
-        snap_dbg = sensor_data.get("snap_debug", "")
-        snap_str = f"|{snap_dbg}" if snap_dbg else ""
-
-        na_val = float(state[22]) if len(state) > 22 else 0.0
-        nh_val = float(state[23]) if len(state) > 23 else 0.0
-        on_object = state[11] > 0.5
-        store_name1 = "bypass" if (path_blocked and na_val < 0 and on_object) else ("direct" if on_object else "free")
-        store_name2 = "bypass" if (path_blocked and (not same_side) and on_object) else  ("direct" if on_object else "free")
-
-        return (
-            f"[phase={phase}"
-            f"|pb={int(path_blocked)}"
-            f"|d={depth:.1f}"
-            f"|al={alignment:.2f}"
-            f"|eff={eff:.2f}"
-            f"{normal_str}"
-            f"{pos_str}"
-            f"{subgoal_str}"
-            f"{fly_debug_str}"
-            f"{snap_str}]"
-            f"|na={na_val:.2f}|nh={nh_val:.2f}|store={store_name1}/{store_name2}"
-        )
-    
     @property
     def is_training(self):
         if self.mode in ("train", "train_adapt_epsilon", "adaptive"):
@@ -904,7 +824,7 @@ class RLGoalApproachController:
                     next_q, next_conf = next_store.get_q_values_with_confidence(state)
                     next_q = self.apply_action_mask(next_q, state)
                     max_next_q = float(np.max(next_q))
-                    # NEW: cap bootstrap to prevent Q blow-up
+                    # cap bootstrap to prevent Q blow-up
                     q_cap = float(self.config.get("bootstrap_q_cap", 0.0) or 0.0)
                     if q_cap > 0.0:
                         max_next_q = float(np.clip(max_next_q, -q_cap, q_cap))
@@ -1106,7 +1026,7 @@ class RLGoalApproachController:
         else:
             norm_height = 0.5
 
-        # ── Up direction in agent local frame (NEW) ──
+        # ── Up direction in agent local frame ──
         up_world = np.array(sensor_data.get("up_direction", [0, 0, 1]), dtype=float)
         up_len = np.linalg.norm(up_world)
         if up_len > 1e-8:
@@ -1132,10 +1052,10 @@ class RLGoalApproachController:
                 [path_blocked_val],   # [18]    1D
                 [movement_efficiency],# [19]    1D
                 projected_2d,         # [20:22]
-                [normal_agreement],       # [22]    1D  NEW
-                [norm_height],            # [23]    1D  NEW
-                up_local,                 # [24:27]  NEW
-                [same_side_flag],         # [27]   NEW
+                [normal_agreement],       # [22]    1D
+                [norm_height],            # [23]    1D
+                up_local,                 # [24:27]
+                [same_side_flag],         # [27]
             ]
         )
 
@@ -1918,7 +1838,7 @@ class RLGoalApproachController:
                         is_hollow = bool(sensor_data.get("is_hollow", False))
 
                         # ─────────────────────────────────────────────
-                        # HOLLOW: rim-based shaping (as before)
+                        # HOLLOW: rim-based shaping
                         # ─────────────────────────────────────────────
                         if is_hollow:
                             up_dir = np.asarray(sensor_data.get("up_direction", [0, 0, 1]), dtype=float)
@@ -1947,7 +1867,7 @@ class RLGoalApproachController:
                                     reward += -0.2
 
                         # ─────────────────────────────────────────────
-                        # NON-HOLLOW THIN: edge-based shaping (NEW)
+                        # NON-HOLLOW THIN: edge-based shaping
                         # ─────────────────────────────────────────────
                         else:
                             center_raw = sensor_data.get("object_center", None)
@@ -1987,7 +1907,7 @@ class RLGoalApproachController:
                                     # store current for next step
                                     self._prev_edge_dist = float(edge_dist) if edge_dist is not None else None
                                     
-                                    # NEW: reuse rim_progress for insertion/td_debug pipeline
+                                    # reuse rim_progress for insertion/td_debug pipeline
                                     rim_progress = float(edge_progress)
 
                                     EDGE_SCALE = float(cfg.get("reward_edge_progress_scale", 2.0))
@@ -2288,7 +2208,6 @@ class RLGoalApproachController:
             ExperienceExtractor.DISCRETE_TO_PSAC
             .get(action, (0, lambda c: []))
         )
-        # Вызвать только тип, не params
         action_type = (
             ExperienceExtractor
             .DISCRETE_TO_PSAC[action][0]
@@ -2393,95 +2312,6 @@ class RLGoalApproachController:
             strategic_source="heuristic_only",
         )
         return action_index, {"interpretation": dbg, "chosen_action": action_index}
-
-    def _choose_action_heuristic_old(self, state, current_pose, sensor_data):
-        heuristic, _ = self._compute_heuristic_bias(
-            state=state,
-            current_pose=current_pose,
-            sensor_data=sensor_data,
-            prev_action=self._last_action,
-        )
-        combined = self.apply_action_mask(heuristic, state)
-        action_index = None
-        current_phase = getattr(self, "_current_phase", "CRAWL_TO_GOAL")
-        on_object = state[11] > 0.5
-        self._episode_phase_counts[current_phase] = self._episode_phase_counts.get(current_phase, 0) + 1
-
-        if on_object:
-            same_side = sensor_data.get("same_side", True)
-            path_blocked = sensor_data.get("path_blocked", False)
-            strategic_h = self._compute_strategic_heuristic(current_phase, on_object=True)
-            if (
-                strategic_h[1] > strategic_h[0]
-                and self._can_detach(state)
-                and (path_blocked)
-            ):
-                action_index = self.action_space.IDX_DETACH
-                self._strategic_stats["detach_memory_triggered"] += 1
-                t_state = self._compute_detach_transition_state(
-                    state, sensor_data,
-                    movement_efficiency=self._compute_movement_efficiency(window=20),
-                )
-                self._pending_strategic_detach.append({
-                    "state": t_state.copy(),
-                    "step": len(self._episode_transitions),
-                    "phase_was_detach_needed": current_phase == "DETACH_NEEDED",
-                    "path_blocked_before": path_blocked,
-                    "dist_before": float(state[13]),
-                })
-            else:
-                if path_blocked:
-                    self._strategic_stats["detach_heuristic_fallback"] += 1
-
-        elif not on_object:
-            path_blocked = sensor_data.get("path_blocked", False)
-            if path_blocked:
-                if self._current_phase != "FLY_TO_EDGE":
-                    self._current_phase = "FLY_TO_EDGE"
-                self._strategic_stats["direction_memory_keep_edge"] += 1
-            else:
-                if self._current_phase == "FLY_TO_EDGE":
-                    self._current_phase = "FLY_TO_GOAL"
-                    self._cached_fly_direction = None
-                self._strategic_stats["direction_memory_to_goal"] += 1
-            if not path_blocked:
-                self._path_clear_streak += 1
-            else:
-                self._path_clear_streak = 0
-
-        self._prev_phase = current_phase
-
-        if action_index is None:
-            action_index = int(np.argmax(combined))
-
-        if action_index == self.action_space.IDX_DETACH and on_object:
-            already_recorded = (
-                self._pending_strategic_detach
-                and self._pending_strategic_detach[-1]["step"] == len(self._episode_transitions)
-            )
-            if not already_recorded:
-                same_side = sensor_data.get("same_side", True)
-                path_blocked = sensor_data.get("path_blocked", False)
-                t_state = self._compute_detach_transition_state(
-                    state, sensor_data,
-                    movement_efficiency=self._compute_movement_efficiency(window=20),
-                )
-                self._pending_strategic_detach.append({
-                    "state": t_state.copy(),
-                    "step": len(self._episode_transitions),
-                    "phase_was_detach_needed": current_phase == "DETACH_NEEDED",
-                    "same_side_before": same_side,
-                    "path_blocked_before": path_blocked,
-                    "dist_before": float(state[13]),
-                })
-
-        chosen_name = self.action_space.get_info(action_index).name
-        if chosen_name == "detach":
-            self._consecutive_detach_count += 1
-        else:
-            self._consecutive_detach_count = 0
-
-        return action_index
 
     def apply_action_mask(
         self, values: np.ndarray, state: np.ndarray
@@ -3110,7 +2940,7 @@ class RLGoalApproachController:
                 f"[strategic={strategic_source}] " + explanation["interpretation"]
             )
 
-        # ═══ Unified heavy debug prefix (NEW единственный) ═══
+        # ═══ Unified heavy debug prefix ═══
         debug_prefix = self.get_state_debug_info(
             state=state,
             current_pose=current_pose,
@@ -3423,7 +3253,7 @@ class RLGoalApproachController:
                                 else:
                                     up_dir = np.array([0.0, 0.0, 1.0], dtype=float)
 
-                                # NEW: bottom->wall lock (read once)
+                                # bottom->wall lock (read once)
                                 lock = int(getattr(self, "_bottom_wall_lock", 0))
 
                                 for i, deg in enumerate(self.action_space.SURFACE_DIRECTIONS):
@@ -4816,7 +4646,6 @@ class RLGoalApproachController:
         height_axis = int(np.argmax(np.abs(up)))
         up_sign = float(np.sign(up[height_axis]))
 
-        # ═══ Гистерезис cross → orbit ═══
         prev_was_cross = (
             hasattr(self, '_fly_edge_debug')
             and self._fly_edge_debug
@@ -4856,7 +4685,6 @@ class RLGoalApproachController:
         base_dir = fly_dir.copy()
         strategy = "cross" if use_cross else "orbit"
 
-        # ═══ Repulsion с защитой от разворота ═══
         repulsion_vec = np.zeros(3)
         if normal is not None and depth < 30.0:
             n = np.array(normal, dtype=float)
@@ -4868,8 +4696,6 @@ class RLGoalApproachController:
                 repulsion_vec = n * strength
                 fly_dir_with_rep = fly_dir + repulsion_vec
 
-                # Защита: если repulsion развернул направление,
-                # оставляем только перпендикулярную компоненту
                 if np.dot(fly_dir_with_rep, fly_dir) < 0.1:
                     fly_norm = fly_dir / (np.linalg.norm(fly_dir) + 1e-12)
                     rep_parallel = np.dot(repulsion_vec, fly_norm) * fly_norm
@@ -4946,15 +4772,10 @@ class RLGoalApproachController:
         above_rim = (agent_height - rim_height) * up_sign > margin
 
         if above_rim:
-            # ═══ Fix 7: Проверяем — агент внутри горлышка? ═══
-            # Если да — лететь ОТ центра наружу (чтобы выбраться).
-            # Если нет — лететь горизонтально к цели.
             agent_to_center = center - agent_pos
             agent_to_center[height_axis] = 0.0
             dist_from_center = float(np.linalg.norm(agent_to_center))
 
-            # Радиус горлышка (приблизительно — минимальный
-            # горизонтальный extent / 2)
             extents_horiz = [
                 extents[i] for i in range(3) if i != height_axis
             ]
@@ -4963,21 +4784,14 @@ class RLGoalApproachController:
             agent_inside_rim = dist_from_center < rim_radius * 0.9
 
             if agent_inside_rim:
-                # Внутри горлышка — лететь ОТ центра наружу.
-                # goal_dir_horiz может указывать через стенку,
-                # поэтому используем радиальное направление.
                 if dist_from_center > 1e-8:
                     away_from_center = -agent_to_center / dist_from_center
                     fly_dir = away_from_center
                 else:
-                    # В самом центре — любое горизонтальное направление
                     fly_dir = np.zeros(3)
                     fly_dir[(height_axis + 1) % 3] = 1.0
                 inside_str = "inside"
             else:
-                # ═══ Fix 3: За пределами горлышка — горизонтально к цели ═══
-                # Снижение не нужно — FLY_TO_GOAL возьмёт на себя
-                # когда path_blocked станет false.
                 if gh_len > 1e-8:
                     fly_dir = goal_dir_horiz.copy()
                 else:
@@ -4985,7 +4799,6 @@ class RLGoalApproachController:
                 inside_str = "outside"
             vw_str = "N/A"
         else:
-            # Ниже rim — лететь вверх к горлышку
             height_to_rim = abs(rim_height - agent_height)
             vertical_weight = min(
                 height_to_rim / max(max_extent * 0.3, 1.0), 1.0
@@ -5515,7 +5328,6 @@ class RLGoalApproachController:
                         return crawl_dir / crawl_len
                     return None
 
-            # ═══ FIX 6 REVISED (vertical wall, not same_side) ═══
             # For different sides on vertical wall,
             # always crawl toward rim (top opening).
             # The only surface path between inside and
@@ -6108,36 +5920,6 @@ class RLGoalApproachController:
         
         return float(np.clip(net_displacement / total_path, 0.0, 1.0))
         
-    def _compute_movement_efficiency_old(self, window: int = 20) -> float:
-        """Ratio of net displacement to total movement.
-        
-        Measures whether agent is making directional progress
-        (toward goal OR toward edge) vs oscillating in place.
-        Independent of direction — works for both CRAWL_TO_GOAL
-        and CRAWL_TO_EDGE.
-        
-        Returns:
-            Value in [0, 1]:
-            ~0.0 = oscillating (stuck)
-            ~1.0 = moving in consistent direction
-        """
-        if len(self._distance_history) < window:
-            return 0.5
-        
-        recent = self._distance_history[-window:]
-        
-        net_change = abs(recent[-1] - recent[0])
-        
-        total_variation = sum(
-            abs(recent[i+1] - recent[i]) 
-            for i in range(len(recent) - 1)
-        )
-        
-        if total_variation < 1e-8:
-            return 0.0
-        
-        return float(np.clip(net_change / total_variation, 0.0, 1.0))
-
     # ══════════════════════════════════════════════════════════
     # COORDINATE TRANSFORMS
     # ══════════════════════════════════════════════════════════
@@ -6212,7 +5994,7 @@ class RLGoalApproachController:
 
                 self._strategic_stats["detach_total"] += 1
 
-                # ═══ CHANGED: reward based on geometric outcome ═══
+                # ═══ reward based on geometric outcome ═══
                 path_blocked_before = pending.get("path_blocked_before", True)
 
                 # Find state after landing
@@ -6252,7 +6034,7 @@ class RLGoalApproachController:
                     self._strategic_stats["detach_led_to_collision"] += 1
 
                 elif termination_reason == "timeout":
-                    # ═══ CHANGED: strong penalty for timeout ═══
+                    # ═══ strong penalty for timeout ═══
                     switch_target = -1.0  # was -0.3
                     self._strategic_stats["detach_led_to_timeout"] += 1
 
@@ -6266,7 +6048,7 @@ class RLGoalApproachController:
                         alpha=switch_alpha,
                     )
 
-                # ═══ CHANGED: retrospective stuck states ═══
+                # ═══ retrospective stuck states ═══
                 # Only update if detach was clearly good or bad
                 stuck_states = []
                 for i in range(detach_step - 1, -1, -1):
@@ -6307,7 +6089,7 @@ class RLGoalApproachController:
                                 count_visit=False,
                             )
 
-                # ═══ KEPT: long air penalty ═══
+                # ═══ long air penalty ═══
                 max_reasonable_air = 50
                 if (
                     air_steps_after > max_reasonable_air
@@ -6325,7 +6107,7 @@ class RLGoalApproachController:
         # ── Episodes WITHOUT detach ──
         if not had_detach:
             if goal_reached:
-                # ═══ CHANGED: stay reward only for "decision zone" states ═══
+                # ═══ stay reward only for "decision zone" states ═══
                 for tr in self._episode_transitions:
                     s = tr["state"]
                     if s[11] < 0.5:  # in air — skip
@@ -6352,7 +6134,7 @@ class RLGoalApproachController:
                         )
 
             elif termination_reason == "timeout":
-                # ═══ CHANGED: only penalize stay, do NOT reward switch ═══
+                # ═══ only penalize stay, do NOT reward switch ═══
                 for tr in self._episode_transitions:
                     s = tr["state"]
                     if s[11] < 0.5:
@@ -6378,7 +6160,7 @@ class RLGoalApproachController:
                                 alpha=switch_alpha * 0.5,
                                 count_visit=False,
                             )
-                        # ═══ REMOVED: no counterfactual switch reward ═══
+                        # ═══ no counterfactual switch reward ═══
                         # Was:
                         # self.strategic_detach.update_q_value(
                         #     t_state, action=1, td_target=0.3, ...
@@ -6747,7 +6529,7 @@ class RLGoalApproachController:
                         "switch_preferred_ratio": round(
                             switch_preferred / len(zone_points), 3
                         ),
-                        # ═══ NEW: Q_stay breakdown ═══
+                        # ═══ Q_stay breakdown ═══
                         "q_stay_positive_count": sum(
                             1 for q in q_stays if q > 0.01
                         ),
@@ -6791,7 +6573,7 @@ class RLGoalApproachController:
                         "switch_preferred_ratio": round(
                             switch_preferred / len(zone_points), 3
                         ),
-                        # ═══ NEW: Q_stay breakdown ═══
+                        # ═══ Q_stay breakdown ═══
                         "q_stay_positive_count": sum(
                             1 for q in q_stays if q > 0.01
                         ),
@@ -7097,7 +6879,7 @@ class RLGoalApproachController:
                     next_q, next_conf = next_store.get_q_values_with_confidence(state)
                     next_q = self.apply_action_mask(next_q, state)
                     max_next_q = float(np.max(next_q))
-                    # NEW: cap bootstrap to prevent Q blow-up
+                    # cap bootstrap to prevent Q blow-up
                     q_cap = float(self.config.get("bootstrap_q_cap", 0.0) or 0.0)
                     if q_cap > 0.0:
                         max_next_q = float(np.clip(max_next_q, -q_cap, q_cap))
@@ -7345,7 +7127,7 @@ class RLGoalApproachController:
         if pathlib.Path(detach_base + ".npz").exists():
             s_detach_cfg = {
                 **(config or {}),
-                "state_dim": 5,  # CHANGED: was 4
+                "state_dim": 5,
                 "num_actions": 2,
                 "max_points": cfg.get("transition_max_points", 10000),
                 "k_neighbors": cfg.get("transition_k_neighbors", 5),

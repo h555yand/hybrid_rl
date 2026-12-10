@@ -8,7 +8,8 @@ Hybrid RL is designed for **fast adaptation on new objects** with a safe fallbac
 
 An **arbitrator** selects (or blends) action sources at each step based on Q-store confidence and per-level track records.
 
-[Project page / paper:](./paper.pdf) 
+## You can find details on project paper
+[Project paper LINK](./paper.pdf) 
 
 
 ## Key ideas
@@ -45,20 +46,24 @@ pip install -e .
 
 ## Quick start (high level)
 
-Hybrid RL is environment-agnostic as long as your environment provides the required protocol.
-
 Typical workflow:
 1) **Bootstrap** on simple meshes with heuristic-guided exploration.
 2) **Adaptive deployment** on a new object (Q-store updates online + safe fallback to heuristics).
 3) **Sleep**: retrain SAC offline on collected transitions.
 4) Redeploy adaptive mode.
 
-(Exact scripts/entrypoints depend on your current repo layout; see `examples/` or `scripts/` if present.)
+To run concrete phase:
+1) modify src/hybrid_rl/configs/rl_goal_approach.yaml
+2) run src/hybrid_rl/envs/run_experiment_surf.py
 
 
 ## Environment interface (minimal protocol)
 
-Your environment should provide:
+Hybrid RL is environment-agnostic as long as your environment provides the required protocol.
+We use lightweight environment in Trimesh for 3D Object Navigation.
+Details are src/hybrid_rl/envs/lightweight_env.py
+
+If you want to change the environment your environment should provide:
 
 - `reset() -> sensor_data`
 - `get_pose() -> np.ndarray` (6D pose: position + Euler angles)
@@ -67,17 +72,6 @@ Your environment should provide:
 - `step_continuous(type, params) -> sensor_data` (for SAC)
 
 The `sensor_data` dict is used by `compute_state()` to build the **28D state**.
-
-### Sensor fields expected (reference implementation)
-The reference trimesh environment provides (names may vary in your adapter):
-- `point_normal`, `goal_normal`
-- curvature estimates (`k1`, `k2`)
-- `depth`, `on_object`
-- `path_blocked`
-- `direct_surface_route` (a heuristic proxy that gates rim/cavity transitions on hollow objects)
-
-All distances in the reference env are in **millimeters**.
-
 
 ## 28D state (summary)
 

@@ -2122,9 +2122,9 @@ class RLGoalApproachExperiment:
                 sac_eval_pools=sac_eval_pools,
                 mesh_path=mesh_path,
                 curriculum_levels=eval_curriculum_levels,
-                visualise=self.visualise,              # NEW
-                save_dir=str(self.data_dir),           # NEW (куда складывать)
-                mesh_name=mesh_name,                   # NEW (лейбл)
+                visualise=self.visualise,
+                save_dir=str(self.data_dir),
+                mesh_name=mesh_name,
             )
             all_results[mesh_name] = results
 
@@ -2807,7 +2807,6 @@ class RLGoalApproachExperiment:
                         ep_q_start_qconf.append(0.0)
                         
                 # Sparse samples across episode for global normalization coverage
-                # Sparse samples across episode for global normalization coverage
                 if (step % _SLEEP_Q_STRIDE) == 0:
                     on_object = float(state[11]) > 0.5
 
@@ -2824,7 +2823,6 @@ class RLGoalApproachExperiment:
                         
                 # ═══ Per-episode Q diagnostics ═══
                 # Q confidence уже посчитан внутри arbitrator._get_q_action
-                # Берём из последних значений arbitrator
                 if manager.arbitrator.q_confidence_history:
                     ep_q_confidences.append(manager.arbitrator.q_confidence_history[-1])
                 ep_q_total_steps += 1
@@ -2862,7 +2860,6 @@ class RLGoalApproachExperiment:
                     action_counts.get(act_name, 0) + 1
                 )
 
-                # Track source
                 # Track source — explicit mapping by reason name
                 SOURCE_MAP = {
                     "forced_heuristic": "heuristic",
@@ -2940,7 +2937,7 @@ class RLGoalApproachExperiment:
                 )
                 action_explanations.append(action_full)
 
-                # Short label (картинка/видео)
+                # Short label
                 source_label = source_key.upper().replace("_", " ")
                 action_short_labels.append(
                     f"Step {step + 1:03d} | dist={dist_to_goal:.1f}mm"
@@ -2955,14 +2952,13 @@ class RLGoalApproachExperiment:
             ep_successes.append(success)
             
             # --- NEW: commit sleep-Q norm buffers only for good episodes ---
-            ep_len = len(last_transitions) if last_transitions else ep_steps  # более надёжно last_transitions
+            ep_len = len(last_transitions) if last_transitions else ep_steps
 
             if success and (ep_len < 100):
                 lvl_bucket = _ensure_q_level(adaptive_level)
 
                 # counts
                 lvl_bucket["counts"]["episodes"] += 1
-                # сколько шагов мы реально добавили в qnorm из этого эпизода:
                 lvl_bucket["counts"]["steps_seen"] += ep_len
 
                 # commit start
@@ -3449,7 +3445,7 @@ class RLGoalApproachExperiment:
             episode, current_level, path,
         )
 
-        # ═══ Save sleep-Q normalization data (NEW) ═══
+        # ═══ Save sleep-Q normalization data ═══
         if sleep_q_norm is not None:
             import pickle as _pickle
             q_path = log_dir / "sleep_q_norm.pkl"
@@ -3754,7 +3750,6 @@ class RLGoalApproachExperiment:
         with trails_path.open("rb") as f:
             sleep_data = pickle.load(f)
 
-        # NOTE: keys могут быть int или str — нормализуем
         success_by_level = sleep_data.get("success_trails_by_level", {}) or {}
         if not success_by_level:
             logger.warning("sleep_trails.pkl has no success_trails_by_level (empty)")
@@ -3781,7 +3776,6 @@ class RLGoalApproachExperiment:
             logger.warning("No transitions exported for %s (all levels empty?)", mesh_name)
             return
 
-        # Диагностика
         type_hist = Counter(int(t.action_type) for t in bc_transitions)
         mesh_hist = Counter(int(t.mesh_id) for t in bc_transitions)
         logger.info(
@@ -3818,7 +3812,7 @@ class RLGoalApproachExperiment:
         ############################################
         # ═══ Load sleep-SAC ═══
         ###########################################
-        _run_sleep_sac_complete = True
+        _run_sleep_sac_complete = True # always use complete retraining
         if _run_sleep_sac_complete:
             
             logger.warning("Start SAC sleep option _run_sleep_sac_complete")
@@ -3982,7 +3976,6 @@ class RLGoalApproachExperiment:
             else:
                 logger.warning("SLEEP: no vase success trails found -> vase demo RAW will be empty")
 
-            # фильтрует RAW вазовые демо на “режим горлышка” 
             def _filter_vase_demo_raw_for_rim(
                 transitions: list[PSACTransition],
                 require_same_side_false: bool = True,
@@ -4041,9 +4034,9 @@ class RLGoalApproachExperiment:
 
             vase_demo_raw_rim = _filter_vase_demo_raw_for_rim(
                 vase_demo_raw,
-                require_same_side_false=True,   # ключевое: different-side regime
-                require_on_object=True,         # учим именно crawl на поверхности
-                require_path_blocked=False,     # можно включить True, если хочешь ещё уже
+                require_same_side_false=True, 
+                require_on_object=True,
+                require_path_blocked=False,
             )
 
             logger.info(

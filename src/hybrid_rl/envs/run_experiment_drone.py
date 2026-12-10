@@ -49,21 +49,12 @@ class NumpyEncoder(json.JSONEncoder):
 # ═══════════════════════════════════════════════════════
 
 def load_config(yaml_path: str) -> dict:
-    # 1. Получаем абсолютный путь к текущему файлу run_experiment.py
     current_file = Path(__file__).resolve()
     
-    # 2. Поднимаемся к главной папке библиотеки (src/hybrid_rl/)
-    # current_file.parent — это папка envs/
-    # current_file.parent.parent — это папка hybrid_rl/
     library_root = current_file.parent.parent
     
-    # 3. Строим абсолютный путь к файлу конфигурации относительно корня библиотеки
-    # Если папка configs/ лежит прямо внутри src/hybrid_rl/
     yaml_path = library_root / yaml_path
     
-    # Для отладки можно распечатать получившийся путь, если файл не найдут:
-    # print(f"Ищу конфигурацию по пути: {yaml_path}")
-
     with open(yaml_path) as f:
         raw = yaml.safe_load(f)
     return raw["experiment"]["config"]

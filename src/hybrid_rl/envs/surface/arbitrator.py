@@ -13,15 +13,6 @@
 # limitations under the License.
 
 """Arbitrator: decides which action source to use per step.
-
-Logic:
-  1. Calibration phase (10 ep per source × 3 sources): forced Q/SAC/heuristic
-  2. Normal phase: scoring = confidence × track_record[level]
-     - ML track < heuristic track × 0.75: heuristic fallback
-     - Q >> SAC: Q type + SAC params
-     - Q > SAC, types differ: Q type + Q params
-     - Q > SAC, types agree: blend params (50/50)
-     - SAC > Q: SAC type + SAC params
 """
 
 import logging
@@ -83,47 +74,6 @@ def sac_to_discrete(action_type: int, action_params: np.ndarray) -> int:
         cos_a = float(action_params[1])
         angle = np.degrees(np.arctan2(sin_a, cos_a))
         return 14 if angle >= 0 else 15
-    elif action_type == 5:
-        return 16
-    elif action_type == 6:
-        return 17
-    elif action_type == 7:
-        return 18
-    return 0
-
-def sac_to_discrete_old(action_type: int, action_params: np.ndarray) -> int:
-    if action_type == 0:
-        angle = float(action_params[0]) % 360.0
-        directions = [0, 45, 90, 135, 180, 225, 270, 315]
-        best_idx = 0
-        best_diff = 360.0
-        for i, d in enumerate(directions):
-            diff = abs(angle - d)
-            diff = min(diff, 360 - diff)
-            if diff < best_diff:
-                best_diff = diff
-                best_idx = i
-        return best_idx
-    elif action_type == 1:
-        step = float(action_params[0])
-        if step < 0:
-            return 9
-        elif abs(step) <= 3.0:
-            return 19
-        else:
-            return 8
-    elif action_type == 2:
-        angle = float(action_params[0])
-        if abs(angle) > 10.0:
-            return 22 if angle >= 0 else 23
-        return 10 if angle >= 0 else 11
-    elif action_type == 3:
-        angle = float(action_params[0])
-        if abs(angle) > 10.0:
-            return 20 if angle >= 0 else 21
-        return 12 if angle >= 0 else 13
-    elif action_type == 4:
-        return 14 if float(action_params[0]) >= 0 else 15
     elif action_type == 5:
         return 16
     elif action_type == 6:
@@ -294,11 +244,11 @@ class Arbitrator:
         self._q_streak_to_enter = 3          # need N consecutive steps to enter
         self._q_streak_to_exit = 2           # need N consecutive low steps to exit
         self._q_unreliable_streak = 0
-        self._q_instant_threshold = 0.95  # можно 0.85..0.95
+        self._q_instant_threshold = 0.95
 
         self._heur_roundtrip_total = 0
         self._heur_roundtrip_mismatch = 0
-        self._heur_roundtrip_examples = deque(maxlen=50)  # чтобы увидеть конкретные кейсы
+        self._heur_roundtrip_examples = deque(maxlen=50)
 
     def _needs_calibration(self, level: int) -> Optional[str]:
         """Check if SAC needs calibration on this level.
@@ -593,7 +543,7 @@ class Arbitrator:
         q_type = ExperienceExtractor.DISCRETE_TO_PSAC[q_action][0]
         q_params = self._discrete_to_params(q_action)
 
-        # ═══ Force heuristic when stuck ═══
+        # ═══ Force heuristic ═══
         if self._force_heuristic:
             return *self._decide_heuristic(
                 state, current_pose, sensor_data,

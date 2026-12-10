@@ -14,14 +14,6 @@
 
 """AdaptiveTrainingManager: monitors performance and decides
 when/how to train for new objects.
-
-Modes:
-  - mastered: success_rate > 80%, light tuning (Q alpha*0.1, eps=0.02)
-  - online: 50-80%, full Q learning + periodic SAC updates
-    (critic CQL + actor every 10th step with strong BC),
-    adaptive epsilon based on success rate
-  - offline: < 50% sustained, Q retrain (500 ep, eps 1→0.3)
-    + SAC retrain via PSACTrainer.train(300 ep)
 """
 
 import logging

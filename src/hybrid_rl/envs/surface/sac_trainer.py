@@ -1113,7 +1113,6 @@ class PSACTrainer:
                 self._bc_diag_counter = 0
             self._bc_diag_counter += 1
 
-            # логируем редко, чтобы не спамить
             if self._bc_diag_counter % 200 == 0:
                 from .sac_actor import ACTION_PARAM_BOUNDS
 
@@ -1223,7 +1222,6 @@ class PSACTrainer:
                 float(bc_loss.detach().cpu().item()) if hasattr(bc_loss, "detach") else float(bc_loss),
                 float(self.bc_lambda),
             )
-            # дополнительно: статистика выходов policy на states batch
             with torch.no_grad():
                 at, ap, logp, tprobs = self.actor.sample(states)
                 logger.error(
@@ -1490,7 +1488,7 @@ class PSACTrainer:
                 )
                 current_pose = env.get_pose()
 
-                # ═══ NEW: update tracking ═══
+                # ═══ update tracking ═══
                 next_raw = self.compute_state(
                     env, controller, current_pose,
                     sensor_data,
@@ -1897,8 +1895,8 @@ class PSACTrainer:
                 output_dir=Path(save_dir),
                 mesh_name=mesh_name,
                 stage="sac_train",
-                max_per_type_per_level=5,  # больше для debug
-                timeout_frame_interval=50,  # чаще кадры для 
+                max_per_type_per_level=5,
+                timeout_frame_interval=50,
                 visualize_mode=visualise
             )
 
@@ -2868,7 +2866,7 @@ class PSACTrainer:
             ),
         )
 
-        # ═══ NEW: save Strategic SACs ═══
+        # ═══ save Strategic SACs ═══
         if self.strategic_detach_sac is not None:
             self.strategic_detach_sac.save(
                 str(dirpath / "strategic_detach_sac")
@@ -2936,7 +2934,7 @@ class PSACTrainer:
             else np.ones(3)
         )
 
-        # ═══ NEW: load Strategic SACs ═══
+        # ═══ load Strategic SACs ═══
         detach_path = (
             dirpath / "strategic_detach_sac"
         )
