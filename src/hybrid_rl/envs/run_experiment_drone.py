@@ -24,6 +24,10 @@ from drone.drone_controller_vel import DroneControllerVel
 from drone.curriculum import CurriculumManager, TRAP_SCENARIOS
 from drone.step_logger import StepLogger
 
+from core.base_arbitrator import BaseArbitrator
+from core.base_adaptive_manager import BaseAdaptiveManager
+from drone.drone_env_adapter import DroneEnvAdapter
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -846,6 +850,899 @@ def evaluate(config: dict):
     return all_results
 
 # ═══════════════════════════════════════════════════════
+# Adaptive for Drones
+# ═══════════════════════════════════════════════════════
+# ── Helpers ──
+
+def _count_sources(logs: list[dict]) -> dict:
+    """Count dominant sources in recent episodes."""
+    from collections import Counter
+    counts = Counter(
+        l.get("dominant_source", "unknown") for l in logs
+    )
+    total = max(sum(counts.values()), 1)
+    return {
+        k: {"count": v, "rate": round(v / total, 3)}
+        for k, v in counts.most_common()
+    }
+
+
+def _count_results(logs: list[dict]) -> dict:
+    """Count results in recent episodes."""
+    from collections import Counter
+    counts = Counter(
+        l.get("result", "unknown") for l in logs
+    )
+    total = max(sum(counts.values()), 1)
+    return {
+        k: {"count": v, "rate": round(v / total, 3)}
+        for k, v in counts.most_common()
+    }
+
+
+# ── Episode runner ──
+
+SOURCE_MAP = {
+    "forced_heuristic": "heuristic",
+    "calibration_sac": "sac",
+    "q_NOT_reliable_sac_proven": "sac",
+    "q_NOT_reliable_heuristic_default": "heuristic",
+    "blend_agree": "blend",
+    "q_reliable_disagree": "q_store",
+    "q_reliable": "q_store",
+}
+
+
+def run_adaptive_episode(
+    env: PyBulletDroneEnv,
+    controller: DroneControllerVel,
+    manager: BaseAdaptiveManager,
+    adapter: DroneEnvAdapter,
+    stage: dict,
+    episode_idx: int,
+    base_seed: int,
+    adaptive_level: int = 0,
+    max_steps: int = 6000,
+) -> dict:
+    """Run single adaptive episode for drone.
+
+    Arbitrator decides action source (Q-store vs heuristic).
+    Controller learns from every step via update_only().
+    """
+
+    sensor_data = env.reset()
+    pos = np.array(sensor_data["position"])
+
+    # ── Goal & obstacles ──
+    trap = is_trap_episode(stage, episode_idx, base_seed)
+    trap_name = ""
+
+    if trap:
+        goal_pose, obstacles, trap_name = generate_trap(
+            episode_idx, pos, base_seed,
+        )
+    else:
+        goal_pose = generate_goal(
+            stage, episode_idx, pos,
+            env._dome_size, base_seed,
+        )
+        obstacles = generate_obstacles(
+            stage, episode_idx, pos,
+            goal_pose[:3], base_seed,
+        )
+
+    env.set_goal(goal_pose)
+    env.spawn_obstacles(obstacles)
+
+    sensor_data = env.get_sensor_data()
+    start_pos = pos.copy()
+    start_dist = float(sensor_data["distance_to_goal"])
+
+    controller.set_new_goal(goal_pose, start_pos)
+    manager.arbitrator.start_episode(level=adaptive_level)
+
+    prev_counts = dict(controller._termination_counts)
+
+    # ── Per-step tracking ──
+    ep_sources: list[str] = []
+    ep_q_confidences: list[float] = []
+    ep_actions: list[int] = []
+
+    episode_log = {
+        "episode": episode_idx,
+        "stage": stage["name"],
+        "level": adaptive_level,
+        "start_distance": round(start_dist, 4),
+        "num_obstacles": len(obstacles),
+        "is_trap": trap,
+        "trap_name": trap_name,
+        "result": None,
+        "total_steps": 0,
+        "reward": 0.0,
+    }
+
+    # ── Step loop ──
+    for step in range(max_steps):
+        state = controller._compute_state(sensor_data)
+        pose = np.array(sensor_data["position"])
+
+        # Arbitrator decides
+        action_idx, source_reason, q_values, confidence_info = (
+            manager.get_action(state, pose, sensor_data)
+        )
+
+        # Track source
+        reason_name = (
+            source_reason.split("(")[0]
+            if "(" in source_reason
+            else source_reason
+        )
+        source_key = SOURCE_MAP.get(reason_name, "heuristic")
+        ep_sources.append(source_key)
+
+        # Track Q confidence
+        if confidence_info is not None:
+            ep_q_confidences.append(
+                float(confidence_info.get("overall", 0.0))
+            )
+
+        # Track action
+        ep_actions.append(int(action_idx))
+
+        # Execute
+        sensor_data = env.step_discrete(
+            action_idx, controller.action_space
+        )
+
+        # Q-store learns
+        reward, done, debug = controller.update_only(
+            np.array(sensor_data["position"]),
+            sensor_data, action_idx,
+            source_key, reason_name,
+        )
+
+        episode_log["total_steps"] = step + 1
+
+        if done:
+            break
+
+    # ── Determine result ──
+    current_counts = dict(controller._termination_counts)
+    for term_type in (
+        "goal_reached", "collision",
+        "out_of_bounds", "timeout",
+    ):
+        if current_counts.get(term_type, 0) > prev_counts.get(
+            term_type, 0
+        ):
+            episode_log["result"] = term_type
+            break
+
+    if episode_log["result"] is None:
+        episode_log["result"] = "timeout"
+        episode_log["total_steps"] = max_steps
+
+    # ── Episode stats ──
+    final_dist = float(sensor_data["distance_to_goal"])
+    episode_log["final_distance"] = round(final_dist, 4)
+    episode_log["reward"] = round(controller._episode_reward, 2)
+    episode_log["epsilon"] = round(controller.epsilon, 4)
+    episode_log["mode"] = manager.mode
+
+    # Source distribution (per-step)
+    from collections import Counter
+    source_counter = Counter(ep_sources)
+    total_steps_src = max(sum(source_counter.values()), 1)
+    episode_log["dominant_source"] = (
+        source_counter.most_common(1)[0][0]
+        if ep_sources else "heuristic"
+    )
+    episode_log["source_distribution"] = {
+        k: round(v / total_steps_src, 3)
+        for k, v in source_counter.most_common()
+    }
+
+    # Q confidence stats
+    episode_log["q_confidence_mean"] = round(
+        float(np.mean(ep_q_confidences))
+        if ep_q_confidences else 0.0, 4,
+    )
+    episode_log["q_confidence_min"] = round(
+        float(np.min(ep_q_confidences))
+        if ep_q_confidences else 0.0, 4,
+    )
+    episode_log["q_confidence_max"] = round(
+        float(np.max(ep_q_confidences))
+        if ep_q_confidences else 0.0, 4,
+    )
+
+    # Action distribution
+    action_counter = Counter(ep_actions)
+    total_actions = max(sum(action_counter.values()), 1)
+    episode_log["action_distribution"] = {
+        adapter.get_action_name(k): {
+            "count": v,
+            "rate": round(v / total_actions, 3),
+        }
+        for k, v in action_counter.most_common(5)
+    }
+
+    # ── Notify manager & arbitrator ──
+    transitions = controller._episode_transitions.copy()
+    success = episode_log["result"] == "goal_reached"
+    manager.on_episode_complete(
+        success=success, transitions=transitions,
+    )
+    manager.arbitrator.on_episode_end(success)
+
+    return episode_log
+
+
+# ── Stage runner ──
+
+def run_adaptive_stage(
+    config: dict,
+    stage: dict,
+    stage_idx: int,
+    controller: DroneControllerVel | None,
+    output_dir: Path,
+    log_dir: Path,
+) -> DroneControllerVel:
+    """Run one adaptive stage for drone.
+
+    Key differences from training:
+    - Loads pre-trained model
+    - Arbitrator decides Q-store vs heuristic per step
+    - Q-store continues learning online
+    - Curriculum with level promotion
+    - Periodic snapshots with full arbitrator stats
+    """
+    stage_name = stage["name"]
+    episodes = stage["episodes"]
+    max_steps = config["rl_config"]["max_steps_per_goal"]
+    seed = config["seed"] + stage_idx * 10000 + 50000
+
+    logger.info(
+        "\n%s\nADAPTIVE STAGE %d: %s (%d episodes)\n%s",
+        "=" * 60, stage_idx, stage_name, episodes, "=" * 60,
+    )
+
+    np.random.seed(seed)
+
+    # ══════════════════════════════════════════════════
+    # Controller config
+    # ══════════════════════════════════════════════════
+    ctrl_cfg = build_controller_config(config, stage)
+    ctrl_cfg["mode"] = "adaptive"
+    ctrl_cfg["warmup_episodes"] = 0
+
+    # ══════════════════════════════════════════════════
+    # Load controller
+    # ══════════════════════════════════════════════════
+    if stage.get("load_mode") == "auto" and controller is not None:
+        controller.config.update(ctrl_cfg)
+        controller.mode = "adaptive"
+        logger.info("Continuing from previous adaptive stage")
+    else:
+        candidates = []
+        load_from = stage.get("load_from")
+        if load_from:
+            candidates.append(Path(load_from))
+
+        train_ckpt_dir = Path(config.get("logging", {}).get(
+            "checkpoint_dir", "checkpoints/drone_vel"
+        ))
+        candidates.extend([
+            output_dir / "latest",
+            train_ckpt_dir / "final",
+            train_ckpt_dir / "latest",
+        ])
+
+        loaded = False
+        for ckpt in candidates:
+            if ckpt.exists() and (ckpt / "config.json").exists():
+                controller = DroneControllerVel.load(
+                    str(ckpt), agent_id="drone_0",
+                    config=ctrl_cfg,
+                )
+                controller.mode = "adaptive"
+                logger.info("Loaded checkpoint from %s", ckpt)
+                loaded = True
+                break
+
+        if not loaded:
+            logger.warning(
+                "No pre-trained model found! "
+                "Creating fresh controller (not recommended)."
+            )
+            controller = DroneControllerVel(
+                agent_id="drone_0", config=ctrl_cfg,
+            )
+
+    # ══════════════════════════════════════════════════
+    # Normalization: unfreeze for adaptive
+    # ══════════════════════════════════════════════════
+    if stage.get("unfreeze_normalization", True):
+        for store in [
+            controller.q_store_go,
+            controller.q_store_avoid,
+        ]:
+            store._norm_frozen = False
+            store._freeze_done = False
+            logger.info(
+                "Unfroze normalization for %s "
+                "(buffer=%d, warmup=%d)",
+                store.name,
+                len(store._state_buffer),
+                store.norm_warmup_steps,
+            )
+
+    # ══════════════════════════════════════════════════
+    # Environment
+    # ══════════════════════════════════════════════════
+    env = PyBulletDroneEnv(
+        render=config.get("render", False),
+        flight_dome_size=config["flight_dome_size"],
+        max_steps=max_steps,
+        goal_reach_distance=ctrl_cfg["goal_reach_distance"],
+        initial_altitude=config["initial_altitude"],
+        ctrl_freq=config["ctrl_freq"],
+        pyb_freq=config["pyb_freq"],
+    )
+
+    # ══════════════════════════════════════════════════
+    # Adapter → Arbitrator → Manager
+    # ══════════════════════════════════════════════════
+    adapter = DroneEnvAdapter(controller=controller)
+
+    arbitrator = BaseArbitrator(
+        adapter=adapter,
+        force_heuristic=False,
+        temperature_override=config["rl_config"].get(
+            "temperature_override", None
+        ),
+    )
+    arbitrator._warmup_running_stats()
+
+    manager = BaseAdaptiveManager(
+        adapter=adapter,
+        arbitrator=arbitrator,
+        config=ctrl_cfg,
+        promote_threshold=stage.get("promote_threshold", 0.7),
+        promote_window=stage.get("promote_window", 50),
+    )
+
+    # ══════════════════════════════════════════════════
+    # Curriculum levels
+    # ══════════════════════════════════════════════════
+    curriculum_levels = stage.get("curriculum_levels", [stage])
+    if not isinstance(curriculum_levels, list):
+        curriculum_levels = [curriculum_levels]
+
+    # ══════════════════════════════════════════════════
+    # Tracking state
+    # ══════════════════════════════════════════════════
+    log_cfg = config.get("logging", {})
+    save_every = log_cfg.get("save_every", 100)
+    snapshot_every = log_cfg.get("adaptive_snapshot_every", 50)
+
+    recent_results = deque(maxlen=50)
+    total_goals = 0
+    t_start = time.time()
+    stage_logs: list[dict] = []
+    snapshot_log: list[dict] = []
+
+    adaptive_level = 0
+    promote_window_buf: list[bool] = []
+    promote_threshold = stage.get("promote_threshold", 0.7)
+    promote_window_size = stage.get("promote_window", 50)
+
+    q_go_initial = controller.q_store_go.next_id
+    q_avoid_initial = controller.q_store_avoid.next_id
+
+    # Per-level episode tracking
+    level_episode_counts: dict[int, int] = {}
+    level_goal_counts: dict[int, int] = {}
+    level_collision_counts: dict[int, int] = {}
+    level_timeout_counts: dict[int, int] = {}
+
+    stage_log_dir = log_dir / stage_name
+    stage_log_dir.mkdir(parents=True, exist_ok=True)
+
+    logger.info(
+        "Adaptive stage '%s': %d episodes, %d curriculum levels, "
+        "Q-store GO=%d AVOID=%d points, "
+        "snapshot_every=%d, save_every=%d",
+        stage_name, episodes, len(curriculum_levels),
+        q_go_initial, q_avoid_initial,
+        snapshot_every, save_every,
+    )
+
+    # ══════════════════════════════════════════════════
+    # Main loop
+    # ══════════════════════════════════════════════════
+    for ep in range(1, episodes + 1):
+        # Select curriculum level config
+        current_level_cfg = curriculum_levels[
+            min(adaptive_level, len(curriculum_levels) - 1)
+        ]
+        merged_stage = {**stage, **current_level_cfg}
+
+        # ── Run episode ──
+        episode_log = run_adaptive_episode(
+            env=env,
+            controller=controller,
+            manager=manager,
+            adapter=adapter,
+            stage=merged_stage,
+            episode_idx=ep,
+            base_seed=seed,
+            adaptive_level=adaptive_level,
+            max_steps=max_steps,
+        )
+
+        result = episode_log["result"]
+        is_success = result == "goal_reached"
+        if is_success:
+            total_goals += 1
+        recent_results.append(1 if is_success else 0)
+        success_rate = sum(recent_results) / len(recent_results)
+
+        stage_logs.append(episode_log)
+
+        # ── Per-level tracking ──
+        level_episode_counts[adaptive_level] = (
+            level_episode_counts.get(adaptive_level, 0) + 1
+        )
+        if is_success:
+            level_goal_counts[adaptive_level] = (
+                level_goal_counts.get(adaptive_level, 0) + 1
+            )
+        elif result == "collision":
+            level_collision_counts[adaptive_level] = (
+                level_collision_counts.get(adaptive_level, 0) + 1
+            )
+        elif result in ("timeout", "out_of_bounds"):
+            level_timeout_counts[adaptive_level] = (
+                level_timeout_counts.get(adaptive_level, 0) + 1
+            )
+
+        # ── Console output ──
+        elapsed = time.time() - t_start
+        status = "✅" if is_success else "❌"
+        trap_str = (
+            f" 🪤{episode_log['trap_name']}"
+            if episode_log.get("is_trap") else ""
+        )
+        src = episode_log.get("dominant_source", "?")
+        q_conf = episode_log.get("q_confidence_mean", 0.0)
+
+        print(
+            f"[{stage_name}] "
+            f"Ep {ep:4d}/{episodes} {status} "
+            f"{result:15s}{trap_str} L{adaptive_level} | "
+            f"dist: {episode_log['start_distance']:.1f}"
+            f"→{episode_log['final_distance']:.2f}m | "
+            f"steps: {episode_log['total_steps']:5d} | "
+            f"reward: {episode_log['reward']:+7.1f} | "
+            f"SR50={success_rate:.0%} | "
+            f"src={src:10s} qconf={q_conf:.2f} "
+            f"mode={manager.mode} | "
+            f"Q={controller.q_store_go.next_id}+"
+            f"{controller.q_store_avoid.next_id} | "
+            f"{elapsed:.0f}s"
+        )
+
+        # ── Save checkpoint ──
+        if ep % save_every == 0:
+            controller.save(str(output_dir / "latest"))
+
+        # ══════════════════════════════════════════════
+        # Periodic snapshot
+        # ══════════════════════════════════════════════
+        if ep % snapshot_every == 0:
+            arb_stats = manager.arbitrator.get_stats()
+            mgr_stats = manager.get_stats()
+
+            # Per-level summary
+            per_level_summary = {}
+            for lvl in sorted(level_episode_counts.keys()):
+                lvl_ep = level_episode_counts.get(lvl, 0)
+                lvl_goals = level_goal_counts.get(lvl, 0)
+                lvl_col = level_collision_counts.get(lvl, 0)
+                lvl_tout = level_timeout_counts.get(lvl, 0)
+                per_level_summary[f"level_{lvl}"] = {
+                    "episodes": lvl_ep,
+                    "goals": lvl_goals,
+                    "success_rate": round(
+                        lvl_goals / max(lvl_ep, 1), 3
+                    ),
+                    "collisions": lvl_col,
+                    "timeouts": lvl_tout,
+                }
+
+            snapshot = {
+                "episode": ep,
+                "stage": stage_name,
+                "timestamp": round(time.time() - t_start, 1),
+
+                # Overall progress
+                "current_level": adaptive_level,
+                "mode": manager.mode,
+                "total_goals": total_goals,
+                "total_episodes": ep,
+                "overall_success_rate": round(
+                    total_goals / max(ep, 1), 3
+                ),
+                "rolling_success_rate_50": round(success_rate, 3),
+
+                # Q-store growth
+                "q_store": {
+                    "go_size": controller.q_store_go.next_id,
+                    "avoid_size": controller.q_store_avoid.next_id,
+                    "go_growth": (
+                        controller.q_store_go.next_id - q_go_initial
+                    ),
+                    "avoid_growth": (
+                        controller.q_store_avoid.next_id
+                        - q_avoid_initial
+                    ),
+                },
+
+                # Arbitrator: source selection stats
+                "arbitrator": {
+                    "q_store_rate": arb_stats["q_store_rate"],
+                    "sac_rate": arb_stats["sac_rate"],
+                    "blend_rate": arb_stats["blend_rate"],
+                    "heuristic_rate": arb_stats["heuristic_rate"],
+                    "q_confidence_mean": arb_stats["q_confidence_mean"],
+                    "total_decisions": arb_stats["total_decisions"],
+                },
+
+                # Arbitrator: track records (success rates by source)
+                "track_records": {
+                    "q_success_rate": arb_stats["q_success_rate"],
+                    "sac_success_rate": arb_stats["sac_success_rate"],
+                    "heuristic_success_rate": arb_stats[
+                        "heuristic_success_rate"
+                    ],
+                    "blend_success_rate": arb_stats[
+                        "blend_success_rate"
+                    ],
+                },
+
+                # Per-level from arbitrator
+                "per_level_arbitrator": arb_stats.get(
+                    "per_level_track_record", {}
+                ),
+
+                # Per-level from episode tracking
+                "per_level_results": per_level_summary,
+
+                # Recent episodes source distribution
+                "recent_source_distribution": _count_sources(
+                    stage_logs[-snapshot_every:]
+                ),
+                "recent_results": _count_results(
+                    stage_logs[-snapshot_every:]
+                ),
+
+                # Recent Q confidence trend
+                "recent_q_confidence": {
+                    "mean": round(float(np.mean([
+                        l.get("q_confidence_mean", 0)
+                        for l in stage_logs[-snapshot_every:]
+                    ])), 4),
+                    "min": round(float(np.min([
+                        l.get("q_confidence_min", 0)
+                        for l in stage_logs[-snapshot_every:]
+                    ])), 4),
+                    "max": round(float(np.max([
+                        l.get("q_confidence_max", 0)
+                        for l in stage_logs[-snapshot_every:]
+                    ])), 4),
+                },
+
+                # Manager state
+                "manager": {
+                    "mode": mgr_stats["mode"],
+                    "success_rate": mgr_stats["success_rate"],
+                    "total_episodes": mgr_stats["total_episodes"],
+                },
+            }
+
+            snapshot_log.append(snapshot)
+
+            # Save to file
+            snap_path = (
+                stage_log_dir
+                / f"snapshot_ep_{ep:05d}.json"
+            )
+            with snap_path.open("w") as f:
+                json.dump(snapshot, f, indent=2, cls=NumpyEncoder)
+
+            logger.info(
+                "Snapshot ep %d: SR=%.0%% mode=%s "
+                "q_rate=%.0%% h_rate=%.0%% "
+                "q_sr=%.0%% h_sr=%.0%% "
+                "Q=+%d+%d qconf=%.2f",
+                ep,
+                success_rate * 100,
+                manager.mode,
+                arb_stats["q_store_rate"] * 100,
+                arb_stats["heuristic_rate"] * 100,
+                arb_stats["q_success_rate"] * 100,
+                arb_stats["heuristic_success_rate"] * 100,
+                controller.q_store_go.next_id - q_go_initial,
+                controller.q_store_avoid.next_id - q_avoid_initial,
+                arb_stats["q_confidence_mean"],
+            )
+
+        # ══════════════════════════════════════════════
+        # Curriculum promotion
+        # ══════════════════════════════════════════════
+        promote_window_buf.append(is_success)
+        if len(promote_window_buf) > promote_window_size:
+            promote_window_buf.pop(0)
+
+        if (
+            len(promote_window_buf) == promote_window_size
+            and adaptive_level < len(curriculum_levels) - 1
+        ):
+            rate = sum(promote_window_buf) / promote_window_size
+            if rate >= promote_threshold:
+                adaptive_level += 1
+                promote_window_buf = []
+                logger.info(
+                    "🎓 Promoted to level %d at ep %d "
+                    "(rate=%.3f)",
+                    adaptive_level, ep, rate,
+                )
+
+    # ══════════════════════════════════════════════════
+    # Save stage results
+    # ══════════════════════════════════════════════════
+    stage_dir = output_dir / stage_name
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    controller.save(str(stage_dir))
+
+    # Full episode log
+    with (stage_dir / "stage_log.json").open("w") as f:
+        json.dump(stage_logs, f, indent=2, cls=NumpyEncoder)
+
+    # Stage summary
+    sr = total_goals / max(episodes, 1)
+    collisions = sum(
+        1 for l in stage_logs if l["result"] == "collision"
+    )
+    timeouts = sum(
+        1 for l in stage_logs if l["result"] == "timeout"
+    )
+    oob = sum(
+        1 for l in stage_logs if l["result"] == "out_of_bounds"
+    )
+    trap_episodes = sum(
+        1 for l in stage_logs if l.get("is_trap")
+    )
+    trap_successes = sum(
+        1 for l in stage_logs
+        if l.get("is_trap") and l["result"] == "goal_reached"
+    )
+    avg_reward = (
+        sum(l["reward"] for l in stage_logs) / max(episodes, 1)
+    )
+    avg_steps = (
+        sum(l["total_steps"] for l in stage_logs)
+        / max(episodes, 1)
+    )
+
+    # Source summary across entire stage
+    all_source_dist = _count_sources(stage_logs)
+
+    # Q confidence across entire stage
+    all_q_conf = [
+        l.get("q_confidence_mean", 0) for l in stage_logs
+    ]
+
+    arb_final = manager.arbitrator.get_stats()
+
+    stage_summary = {
+        "stage_name": stage_name,
+        "stage_index": stage_idx,
+        "episodes": episodes,
+        "total_goals": total_goals,
+        "success_rate": round(sr, 3),
+        "collisions": collisions,
+        "timeouts": timeouts,
+        "out_of_bounds": oob,
+        "trap_episodes": trap_episodes,
+        "trap_successes": trap_successes,
+        "trap_success_rate": round(
+            trap_successes / max(trap_episodes, 1), 3
+        ),
+        "avg_reward": round(avg_reward, 1),
+        "avg_steps": round(avg_steps, 1),
+        "final_level": adaptive_level,
+        "final_mode": manager.mode,
+        "time_seconds": round(time.time() - t_start, 1),
+        "sr_last_50": round(
+            sum(recent_results) / max(len(recent_results), 1), 3
+        ),
+
+        # Q-store
+        "q_store_go_points": controller.q_store_go.next_id,
+        "q_store_avoid_points": controller.q_store_avoid.next_id,
+        "q_store_go_growth": (
+            controller.q_store_go.next_id - q_go_initial
+        ),
+        "q_store_avoid_growth": (
+            controller.q_store_avoid.next_id - q_avoid_initial
+        ),
+
+        # Source selection
+        "source_distribution": all_source_dist,
+        "q_confidence_mean": round(
+            float(np.mean(all_q_conf)) if all_q_conf else 0.0, 4
+        ),
+        "q_confidence_std": round(
+            float(np.std(all_q_conf)) if all_q_conf else 0.0, 4
+        ),
+
+        # Arbitrator final state
+        "arbitrator_final": arb_final,
+
+        # Per-level results
+        "per_level": {
+            f"level_{lvl}": {
+                "episodes": level_episode_counts.get(lvl, 0),
+                "goals": level_goal_counts.get(lvl, 0),
+                "success_rate": round(
+                    level_goal_counts.get(lvl, 0)
+                    / max(level_episode_counts.get(lvl, 1), 1),
+                    3,
+                ),
+                "collisions": level_collision_counts.get(lvl, 0),
+                "timeouts": level_timeout_counts.get(lvl, 0),
+            }
+            for lvl in sorted(level_episode_counts.keys())
+        },
+
+        # Snapshots summary
+        "num_snapshots": len(snapshot_log),
+    }
+
+    with (stage_dir / "stage_summary.json").open("w") as f:
+        json.dump(stage_summary, f, indent=2, cls=NumpyEncoder)
+
+    # Save all snapshots in one file too
+    with (stage_dir / "snapshots.json").open("w") as f:
+        json.dump(snapshot_log, f, indent=2, cls=NumpyEncoder)
+
+    env.close()
+
+    # ── Final print ──
+    print(
+        f"\n{'─'*70}\n"
+        f"Adaptive stage '{stage_name}' complete:\n"
+        f"  Goals: {total_goals}/{episodes} ({sr:.0%})\n"
+        f"  Results: col={collisions} tout={timeouts} oob={oob}\n"
+        f"  Traps: {trap_successes}/{trap_episodes}\n"
+        f"  Level: {adaptive_level} | Mode: {manager.mode}\n"
+        f"  Q-store: GO={controller.q_store_go.next_id} "
+        f"(+{controller.q_store_go.next_id - q_go_initial}) "
+        f"AVOID={controller.q_store_avoid.next_id} "
+        f"(+{controller.q_store_avoid.next_id - q_avoid_initial})\n"
+        f"  Sources: {all_source_dist}\n"
+        f"  Q confidence: mean={stage_summary['q_confidence_mean']:.3f} "
+        f"std={stage_summary['q_confidence_std']:.3f}\n"
+        f"  Track records: "
+        f"Q={arb_final['q_success_rate']:.0%} "
+        f"H={arb_final['heuristic_success_rate']:.0%} "
+        f"SAC={arb_final['sac_success_rate']:.0%} "
+        f"Blend={arb_final['blend_success_rate']:.0%}\n"
+        f"  Time: {time.time() - t_start:.0f}s\n"
+        f"{'─'*70}\n"
+    )
+
+    return controller
+
+
+# ── Top-level adaptive ──
+
+def adaptive(config: dict):
+    """Run all adaptive stages sequentially for drone."""
+    log_cfg = config.get("logging", {})
+    output_dir = Path(
+        log_cfg.get(
+            "adaptive_checkpoint_dir",
+            log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
+            + "_adaptive",
+        )
+    )
+    log_dir = Path(
+        log_cfg.get(
+            "adaptive_output_dir",
+            log_cfg.get("output_dir", "results/drone_vel")
+            + "_adaptive",
+        )
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    stages = config.get("adaptive_stages", [])
+    if not stages:
+        logger.warning("No adaptive_stages in config, skipping.")
+        return None
+
+    controller = None
+    t_total = time.time()
+    all_stage_summaries = []
+
+    for idx, stage in enumerate(stages):
+        controller = run_adaptive_stage(
+            config, stage, idx, controller, output_dir, log_dir,
+        )
+
+        # Load stage summary
+        stage_dir = output_dir / stage["name"]
+        summary_path = stage_dir / "stage_summary.json"
+        if summary_path.exists():
+            with open(summary_path) as f:
+                all_stage_summaries.append(json.load(f))
+
+    # Final save
+    if controller:
+        controller.save(str(output_dir / "final"))
+
+    total_time = time.time() - t_total
+
+    # ── Summary table ──
+    print(f"\n{'='*70}")
+    print("ADAPTIVE COMPLETE")
+    print(f"{'='*70}")
+    print(
+        f"{'Stage':<20s} {'SR':>6s} {'Goals':>8s} "
+        f"{'Col':>5s} {'Tout':>5s} {'Traps':>8s} "
+        f"{'Lvl':>4s} {'Mode':<10s} {'Q_rate':>7s} "
+        f"{'H_rate':>7s} {'Time':>6s}"
+    )
+    print("─" * 90)
+    for ss in all_stage_summaries:
+        arb = ss.get("arbitrator_final", {})
+        print(
+            f"{ss['stage_name']:<20s} "
+            f"{ss['success_rate']:>5.0%} "
+            f"{ss['total_goals']:>4d}/{ss['episodes']:<4d}"
+            f"{ss['collisions']:>5d} "
+            f"{ss['timeouts']:>5d} "
+            f"{ss.get('trap_successes', 0):>3d}/"
+            f"{ss.get('trap_episodes', 0):<4d} "
+            f"L{ss['final_level']:>2d} "
+            f"{ss.get('final_mode', '?'):<10s} "
+            f"{arb.get('q_store_rate', 0):>6.0%} "
+            f"{arb.get('heuristic_rate', 0):>6.0%} "
+            f"{ss['time_seconds']:>5.0f}s"
+        )
+    print("─" * 90)
+    print(f"Total time: {total_time:.0f}s")
+    if controller:
+        print(
+            f"Q-store final: GO={controller.q_store_go.next_id}, "
+            f"AVOID={controller.q_store_avoid.next_id} points"
+        )
+    print(f"Checkpoints: {output_dir}/")
+
+    # Save overall summary
+    adaptive_summary = {
+        "total_time": round(total_time, 1),
+        "stages": all_stage_summaries,
+    }
+    with (log_dir / "adaptive_summary.json").open("w") as f:
+        json.dump(adaptive_summary, f, indent=2, cls=NumpyEncoder)
+
+    return controller
+
+# ═══════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════
 
@@ -882,6 +1779,9 @@ def main():
 
     if config.get("do_eval", False):
         evaluate(config)
+
+    if config.get("do_adaptive", False):
+        adaptive(config)
 
     logger.info("Experiment complete: %s", run_name)
 

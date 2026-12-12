@@ -201,6 +201,7 @@ DEFAULT_DRONE_CONFIG_VEL = {
     "min_weight_threshold": 0.01,
     "rebuild_on_freeze": True,
     "norm_min_std": 1e-4,
+    "phase_state_index": 14,   # ← state[14] = flight_phase
 
     # ═══════════════════════════════════════════
     # Training

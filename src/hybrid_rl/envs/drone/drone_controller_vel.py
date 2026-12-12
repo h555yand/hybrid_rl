@@ -56,7 +56,7 @@ from drone.drone_config_vel import DEFAULT_DRONE_CONFIG_VEL
 
 import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from .hnsw_state_store import HNSWStateStore
+from core.hnsw_state_store import HNSWStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +143,7 @@ class DroneControllerVel:
         self,
         agent_id: str,
         config: Optional[Dict] = None,
+        learning_enabled: bool = True
     ):
         self.config = {
             **DEFAULT_DRONE_CONFIG_VEL, **(config or {})
@@ -223,6 +224,7 @@ class DroneControllerVel:
             "out_of_bounds": 0, "timeout": 0,
         }
         self._step_logger = None
+        self.learning_enabled = learning_enabled
 
     # ══════════════════════════════════════════════════
     # STORE SELECTION
@@ -287,6 +289,188 @@ class DroneControllerVel:
         self._step_logger = step_logger
 
     def step(
+        self, sensor_data: Dict[str, Any],
+    ) -> Tuple[Optional[int], Optional[Dict]]:
+        """Step in training/eval mode (controller chooses action).
+
+        Uses same Q-store protection as update_only():
+        - Bootstrap gating by proximity
+        - Source-based insert policy (step = always heuristic-blended)
+        """
+        if self._current_goal is None:
+            return None, None
+
+        self._steps += 1
+        self._total_steps += 1
+
+        prev_phase = self._flight_phase
+        self._update_flight_phase(sensor_data)
+
+        if self._flight_phase != prev_phase and self._step_logger:
+            self._step_logger.log_phase_change(
+                prev_phase, self._flight_phase,
+                sensor_data.get("nearest_obstacle_dist", 3.0),
+            )
+
+        self._avoidance_direction = (
+            self._compute_avoidance_direction(sensor_data)
+        )
+
+        state = self._compute_state(sensor_data)
+        done, termination = self._check_termination(sensor_data)
+        self._update_stuck_counter()
+
+        # Choose action BEFORE Q-update
+        action_index = None
+        explanation = None
+        if not done:
+            action_index, explanation = self._choose_action(
+                state, sensor_data,
+            )
+
+        # Learn from previous step
+        reward = 0.0
+        if self._prev_state is not None:
+            reward = self._compute_reward(
+                state, self._prev_state,
+                self._last_action, sensor_data,
+                self._prev_sensor, termination,
+            )
+            self._episode_reward += reward
+            self._episode_transitions.append({
+                "state": self._prev_state.copy(),
+                "action": int(self._last_action),
+                "reward": float(reward),
+                "source": "self",
+            })
+
+            if (
+                self.is_training
+                and getattr(self, "learning_enabled", True)
+            ):
+                # ── TD target with bootstrap gating ──
+                if done:
+                    td_target = reward
+                else:
+                    next_store = self._select_store(state)
+                    next_q, next_conf = (
+                        next_store.get_q_values_with_confidence(
+                            state
+                        )
+                    )
+
+                    # Weighted Expected SARSA
+                    action_probs = explanation["action_probs"]
+                    max_next_q = float(np.max(next_q))
+                    expected_next_q = float(
+                        np.sum(action_probs * next_q)
+                    )
+                    td_max_weight = self.config.get(
+                        "td_max_weight", 0.5
+                    )
+                    blended_next_q = (
+                        td_max_weight * max_next_q
+                        + (1 - td_max_weight) * expected_next_q
+                    )
+
+                    # Bootstrap cap
+                    q_cap = float(
+                        self.config.get("bootstrap_q_cap", 0.0)
+                        or 0.0
+                    )
+                    if q_cap > 0:
+                        blended_next_q = float(
+                            np.clip(
+                                blended_next_q, -q_cap, q_cap
+                            )
+                        )
+
+                    # Proximity gate
+                    prox = float(
+                        next_conf.get("proximity", 0.0)
+                    )
+                    p0 = float(
+                        self.config.get(
+                            "bootstrap_proximity_p0", 0.3
+                        )
+                    )
+                    beta = float(
+                        np.clip(prox / max(p0, 1e-8), 0.0, 1.0)
+                    )
+
+                    td_target = (
+                        reward
+                        + self.gamma * beta * blended_next_q
+                    )
+
+                # In step() the controller itself chose the action
+                # via heuristic-Q blend → trusted source, always
+                # insert (unless collision)
+                is_collision = termination == "collision"
+                allow_insert = not is_collision
+
+                prev_store = self._select_store(self._prev_state)
+                prev_store.update_q_value(
+                    self._prev_state,
+                    self._last_action,
+                    td_target,
+                    self._get_learning_rate(),
+                    update_q=True,
+                    allow_insert=allow_insert,
+                    count_visit=allow_insert,
+                    touch_recency=True,
+                )
+
+        # Handle termination
+        if done:
+            if self._prev_state is None:
+                reward = self._compute_terminal_reward(termination)
+                self._episode_reward += reward
+
+            if termination == "goal_reached" and self.is_training:
+                self._apply_success_backup()
+            if termination == "collision" and self.is_training:
+                self._apply_collision_backup()
+
+            if self._step_logger:
+                self._step_logger.log_terminal(
+                    step=self._steps,
+                    termination=termination,
+                    sensor_data=sensor_data,
+                    state=state,
+                    flight_phase=self._flight_phase,
+                    reward=reward,
+                    cum_reward=self._episode_reward,
+                )
+
+            self._on_episode_done(termination)
+            return None, None
+
+        # Log and return
+        reason = ""
+        if self._step_logger and self._stuck_steps > 0:
+            reason = f"STUCK({self._stuck_steps}steps)"
+
+        if self._step_logger:
+            self._step_logger.log_step(
+                sensor_data=sensor_data,
+                state=state,
+                action_idx=action_index,
+                explanation=explanation,
+                avoidance_dir=self._avoidance_direction,
+                flight_phase=self._flight_phase,
+                reward=reward,
+                cum_reward=self._episode_reward,
+                reason=reason,
+            )
+
+        self._prev_state = state
+        self._prev_sensor = sensor_data
+        self._last_action = action_index
+
+        return action_index, explanation
+
+    def step_old(
         self, sensor_data: Dict[str, Any]
     ) -> Tuple[Optional[int], Optional[Dict]]:
         if self._current_goal is None:
@@ -411,6 +595,156 @@ class DroneControllerVel:
         self._last_action = action_index
 
         return action_index, explanation
+
+    def update_only(
+        self,
+        pose_after: np.ndarray,
+        sensor_after: dict,
+        action_idx: int,
+        source_key: str = "",
+        reason_name: str = "",
+    ) -> Tuple[float, bool, dict]:
+        """Learn from transition (action chosen by Arbitrator).
+        Q-store protection against self-reinforcing loops
+        """
+        self._steps += 1
+        self._total_steps += 1
+
+        self._update_flight_phase(sensor_after)
+        self._avoidance_direction = (
+            self._compute_avoidance_direction(sensor_after)
+        )
+
+        state = self._compute_state(sensor_after)
+        done, termination = self._check_termination(sensor_after)
+        self._update_stuck_counter()
+
+        reward = 0.0
+        td_debug = {}
+
+        if self._prev_state is not None:
+            reward = self._compute_reward(
+                state, self._prev_state,
+                self._last_action, sensor_after,
+                self._prev_sensor, termination,
+            )
+            self._episode_reward += reward
+            self._episode_transitions.append({
+                "state": self._prev_state.copy(),
+                "action": int(self._last_action),
+                "reward": float(reward),
+                "source": source_key,
+            })
+
+            if (
+                self.is_training
+                and getattr(self, "learning_enabled", True)
+            ):
+                # ══════════════════════════════════════
+                # TD target with bootstrap gating
+                # ══════════════════════════════════════
+                if done:
+                    td_target = reward
+                    beta = 0.0
+                    max_next_q = 0.0
+                else:
+                    next_store = self._select_store(state)
+                    next_q, next_conf = (
+                        next_store.get_q_values_with_confidence(state)
+                    )
+                    max_next_q = float(np.max(next_q))
+
+                    # Bootstrap cap
+                    q_cap = float(
+                        self.config.get("bootstrap_q_cap", 0.0)
+                        or 0.0
+                    )
+                    if q_cap > 0:
+                        max_next_q = float(
+                            np.clip(max_next_q, -q_cap, q_cap)
+                        )
+
+                    # Proximity gate: don't trust bootstrap
+                    # from poorly-covered regions
+                    prox = float(
+                        next_conf.get("proximity", 0.0)
+                    )
+                    p0 = float(
+                        self.config.get(
+                            "bootstrap_proximity_p0", 0.3
+                        )
+                    )
+                    beta = float(
+                        np.clip(prox / max(p0, 1e-8), 0.0, 1.0)
+                    )
+
+                    td_target = (
+                        reward + self.gamma * beta * max_next_q
+                    )
+
+                # ══════════════════════════════════════
+                # Source-based insert/update policy
+                # ══════════════════════════════════════
+                #
+                # Key insight: Q-store self-reinforces.
+                # If Q-store picks action with low confidence
+                # and we insert that point, the next query
+                # will find it as neighbor and trust it more.
+                is_collision = termination == "collision"
+                q_conf = float(
+                    next_conf.get("overall", 0.0)
+                    if not done else 0.0
+                )
+                conf_threshold = float(
+                    self.config.get(
+                        "insert_confidence_threshold", 0.95
+                    )
+                )
+                if (source_key == "heuristic"
+                    or (source_key in ("q_store", "blend") and q_conf >= conf_threshold)
+                    or reason_name == "q_NOT_reliable_sac_proven"
+                ):
+                    allow_insert = not is_collision
+                    allow_update = True
+                else:
+                    allow_insert = False
+                    allow_update = False
+
+                prev_store = self._select_store(self._prev_state)
+                prev_store.update_q_value(
+                    self._prev_state,
+                    self._last_action,
+                    td_target,
+                    self._get_learning_rate(),
+                    update_q=allow_update,
+                    allow_insert=allow_insert,
+                    count_visit=allow_insert,
+                    touch_recency=allow_update,
+                )
+
+                td_debug = {
+                    "td_target": round(td_target, 3),
+                    "reward": round(reward, 3),
+                    "beta": round(beta, 3),
+                    "max_next_q": round(max_next_q, 3),
+                    "source": source_key,
+                    "allow_update": allow_update,
+                    "allow_insert": allow_insert,
+                }
+
+        # Handle termination
+        if done:
+            if termination == "goal_reached" and self.is_training:
+                self._apply_success_backup()
+            if termination == "collision" and self.is_training:
+                self._apply_collision_backup()
+            self._on_episode_done(termination)
+
+        self._prev_state = state
+        self._prev_sensor = sensor_after
+        self._last_action = action_idx
+
+        return reward, done, td_debug
 
     def _compute_terminal_reward(self, termination: str) -> float:
         cfg = self.config
@@ -578,7 +912,7 @@ class DroneControllerVel:
     # ══════════════════════════════════════════════════
     # BACKUP (success/collision) — use _select_store
     # ══════════════════════════════════════════════════
-
+    
     def _apply_success_backup(self):
         if not self._episode_transitions:
             return

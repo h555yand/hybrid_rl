@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {
     "norm_min_std": 1e-4,               # zero dispersion protection
     "rebuild_on_freeze": True,          # rebuild index after freeze
     "feature_weights": None,
+    "phase_state_index": 11,   # state[11] = on_object
     # Actions
     "num_actions": 24,
     "free_step_small": 2.0,

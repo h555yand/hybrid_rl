@@ -1,9 +1,10 @@
 experiment:
   config:
     seed: 42
-    do_train: true
-    do_eval: true
-    do_generate_demos: true
+    do_train: false
+    do_eval: false
+    do_generate_demos: false
+    do_adaptive: true
 
     # ═══════════════════════════════════════════
     # Environment
@@ -35,11 +36,21 @@ experiment:
       v_penalty_max: 0.5
 
       # HNSW Q-store
-      max_points: 500000
+      max_points: 1000000
       k_neighbors: 7
       insert_threshold: 0.50
       norm_min_std: 0.1
       norm_warmup_steps: 50000
+
+      # insert update Q
+      insert_progress_eps: 0.05        
+      bootstrap_progress_eps: 0.0     
+      bootstrap_proximity_p0: 0.3
+      bootstrap_q_cap: 10.0
+      td_error_clip: 10.0          
+      tie_q2_z_threshold: 0.0      
+      tie_t2s_threshold: 0.25      
+      tie_confidence_boost: 0.55 
 
       feature_weights_go:
         0: 2.0
@@ -322,6 +333,53 @@ experiment:
       #  trap_ratio: 1.0
 
     eval_seeds: [44]
+
+    adaptive_stages:
+      # ── Stage 1: Consolidation ──
+      # Same difficulty as end of training.
+      # Goal: verify Q-store works, fill gaps,
+      # let arbitrator calibrate track records.
+      - name: consolidate
+        unfreeze_normalization: true
+        episodes: 200
+        load_mode: null            # load from training checkpoint
+        # load_from: checkpoints/drone_vel/final  # explicit (optional)
+
+        # Promotion settings
+        promote_threshold: 0.7
+        promote_window: 50
+
+        # Curriculum levels (arbitrator promotes through these)
+        curriculum_levels:
+          # Level 0: medium, few obstacles (same as training end)
+          - name: medium_obs
+            min_dist: 4.0
+            max_dist: 8.0
+            min_altitude: 0.3
+            max_altitude: 4.0
+            obstacles: true
+            num_obstacles: 3
+            trap_ratio: 0.1
+
+          # Level 1: far, more obstacles
+          - name: far_obs
+            min_dist: 6.0
+            max_dist: 10.0
+            min_altitude: 0.3
+            max_altitude: 5.0
+            obstacles: true
+            num_obstacles: 5
+            trap_ratio: 0.15
+
+        # Fallback (used if curriculum_levels missing)
+        min_dist: 4.0
+        max_dist: 8.0
+        min_altitude: 0.3
+        max_altitude: 4.0
+        obstacles: true
+        num_obstacles: 3
+        trap_ratio: 0.1
+
 
     # ═══════════════════════════════════════════
     # Logging
