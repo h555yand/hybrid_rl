@@ -2,9 +2,20 @@
 
 ## Abstract
 
-We extend the hybrid reinforcement learning architecture originally developed for 
-[goal-directed 3D surface navigation](#bio-inspired-hybrid-rl-for-3d-object-navigation)
-to autonomous drone flight with obstacle avoidance. The parent project demonstrated that combining **episodic memory** (HNSW Q-store), **parametric skills** (SAC), **geometric heuristics**, and **adaptive arbitration** achieves 91% navigation success on object surfaces, generalizes to unseen objects (81%), and transfers across simulators without retraining (74% on YCB objects in MuJoCo).
+We extend the hybrid reinforcement learning architecture originally developed for [goal-directed 3D surface navigation](./paper.pdf) to autonomous drone flight with obstacle avoidance. 
+
+The parent project demonstrated the promising results of combination: **episodic memory** (HNSW Q-store), **parametric skills** (SAC), **geometric heuristics**, and **adaptive arbitration**.
+In a trimesh simulator, we first train the system on three primitive meshes (cube, sphere, cylinder). 
+### Cross-method evaluation results after training
+| Object | Q-Learning | SAC | Heuristic |
+|--------|:----------:|:---:|:---------:|
+| **cube** | 93% | 94% | 99% |
+| **sphere** | 100% | 100% | 100% |
+| **cylinder** | 90% | 98% | 93% |
+
+We then evaluate adaptive deployment on a new hollow vase object. On vase, the adaptive controller reaches 92% success after 350 episodes with heuristics as fallback for unknown cases: (L0) the goal and the agent are on the inner wall with negative curvature, (L2) the goal is on the opposite side of the wall, so the agent must reach a rim/edge first and then crawl to the goal.
+Q-store learns online during adaptation and improves vase success rate from 58% to 99% on L0 and from 33% to 57% on L2. SAC needs online retraining on collected trails in sleep mode and improves vase success rate from 78% to 100% on L0 and from 41% to 98% on L2.
+After Q-store online adaptation and SAC sleep consolidation, we evaluate adaptive mode again on 350 episodes. The heuristics are no longer selected on vase, while the total success rate reaches 98% and Q-store L2 improves to 68%.
 
 This project investigates whether the same bio-inspired hybrid architecture applies to a fundamentally different domain: 3D free flight with dynamic obstacle avoidance. We adapt the state representation, action space, and behavioral phases to drone navigation in PyBullet (VelocityAviary), and present initial Phase 1 results (Q-learning with heuristic guidance) as a foundation for the full pipeline.
 
@@ -53,7 +64,7 @@ We propose a hybrid RL system that mirrors how biological agents learn motor ski
 ### Key Observations: Where Our Approach Differs
 
 **1. Online adaptation is rare in drone navigation.**
-Most systems freeze the policy after training. End-to-end deep RL (Swift, Agile Autonomy) deploys a fixed neural network. PX4 runs fixed rules. Imitation learning produces a static BC/RL policy. Our HNSW Q-store is append-only — it learns on every step during deployment, adding new experiences without modifying existing ones. Dreamer v3 is the closest comparison: it updates its world model online, but this requires gradient-based optimization of a large neural network. Our Q-store update is a single write operation — O(log n) insert with no backpropagation. The parent project demonstrated this during 2,000 adaptive episodes on an unseen object, where online Q-learning improved performance from initial deployment without degrading previously learned skills. Whether this lightweight online adaptation provides meaningful improvement for drone obstacle avoidance is a hypothesis we are testing.
+Most systems freeze the policy after training. End-to-end deep RL (Swift, Agile Autonomy) deploys a fixed neural network. PX4 runs fixed rules. Imitation learning produces a static BC/RL policy. Our HNSW Q-store is append-only — it learns on every step during deployment, adding new experiences without modifying existing ones. Dreamer v3 is the closest comparison: it updates its world model online, but this requires gradient-based optimization of a large neural network. Our Q-store update is a single write operation — O(log n) insert with no backpropagation. The parent project demonstrated this during 350 adaptive episodes on an unseen object, where online Q-learning improved performance from initial deployment without degrading previously learned skills. Whether this lightweight online adaptation provides meaningful improvement for drone obstacle avoidance is a hypothesis we are testing.
 
 **2. Confidence estimation is architecturally absent from mainstream approaches.**
 Neural network policies (PPO, SAC, BC) always produce an output with no reliable uncertainty signal — a policy trained in open spaces will confidently command "fly forward" into an unseen obstacle configuration. Bayesian and ensemble methods can estimate uncertainty but add significant computational cost. Our HNSW Q-store provides confidence as a byproduct of its retrieval mechanism: the distance to the nearest neighbor in state space directly indicates familiarity. Close neighbors with many visits and consistent Q-values → high confidence → trust Q. Distant neighbors or few visits → low confidence → fall back to heuristic. This is not a separate uncertainty module — it emerges from the data structure itself. The parent project showed that confidence-gated arbitration (blend mode: 85.3%) outperformed both Q-store alone and heuristic alone. Current drone results show a consistent pattern: the system performs better with heuristic support (ε=0.3) than with Q-store dominant (ε=0.1), confirming that confidence-aware blending adds value even before the full adaptive arbitrator is implemented.
