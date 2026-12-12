@@ -57,9 +57,9 @@ We propose a hybrid RL system that mirrors how biological agents learn motor ski
 
 2. **Skills through repetition.** Successful episodic experiences are distilled into a parametric policy (SAC) via behavioral cloning, then refined through reinforcement learning. This is analogous to the transition from declarative to procedural memory — from "I remember turning left here" to "I automatically turn left in situations like this." This phase is planned but not yet implemented for the drone domain.
 
-3. **Adaptive arbitration.** A metacognitive layer decides per step whether to trust episodic memory, learned skills, or geometric heuristics, based on confidence estimates and rolling track records. This is analogous to the brain's ability to switch between habitual and deliberate behavior depending on familiarity and stakes. The parent project demonstrated that this arbitration (blend mode: 85.3% success) outperforms any single source alone.
+3. **Adaptive arbitration.** A metacognitive layer decides per step whether to trust episodic memory, learned skills, or geometric heuristics, based on confidence estimates and rolling track records. This is analogous to the brain's ability to switch between habitual and deliberate behavior depending on familiarity and stakes.
 
-4. **Environment-agnostic design.** The state representation uses only relative geometric features in the agent's body frame — direction to goal, obstacle distances, velocity — rather than absolute positions or simulator-specific signals. This enables policies trained in one environment to transfer to another. The parent project demonstrated 74% zero-shot sim-to-sim transfer using this principle; we apply the same design to the drone's 28D state vector.
+4. **Environment-agnostic design.** The state representation uses only relative geometric features in the agent's body frame — direction to goal, obstacle distances, velocity — rather than absolute positions or simulator-specific signals. This enables policies trained in one environment to transfer to another.
 
 ### Key Observations: Where Our Approach Differs
 
@@ -67,16 +67,16 @@ We propose a hybrid RL system that mirrors how biological agents learn motor ski
 Most systems freeze the policy after training. End-to-end deep RL (Swift, Agile Autonomy) deploys a fixed neural network. PX4 runs fixed rules. Imitation learning produces a static BC/RL policy. Our HNSW Q-store is append-only — it learns on every step during deployment, adding new experiences without modifying existing ones. Dreamer v3 is the closest comparison: it updates its world model online, but this requires gradient-based optimization of a large neural network. Our Q-store update is a single write operation — O(log n) insert with no backpropagation. The parent project demonstrated this during 350 adaptive episodes on an unseen object, where online Q-learning improved performance from initial deployment without degrading previously learned skills. Whether this lightweight online adaptation provides meaningful improvement for drone obstacle avoidance is a hypothesis we are testing.
 
 **2. Confidence estimation is architecturally absent from mainstream approaches.**
-Neural network policies (PPO, SAC, BC) always produce an output with no reliable uncertainty signal — a policy trained in open spaces will confidently command "fly forward" into an unseen obstacle configuration. Bayesian and ensemble methods can estimate uncertainty but add significant computational cost. Our HNSW Q-store provides confidence as a byproduct of its retrieval mechanism: the distance to the nearest neighbor in state space directly indicates familiarity. Close neighbors with many visits and consistent Q-values → high confidence → trust Q. Distant neighbors or few visits → low confidence → fall back to heuristic. This is not a separate uncertainty module — it emerges from the data structure itself. The parent project showed that confidence-gated arbitration (blend mode: 85.3%) outperformed both Q-store alone and heuristic alone. Current drone results show a consistent pattern: the system performs better with heuristic support (ε=0.3) than with Q-store dominant (ε=0.1), confirming that confidence-aware blending adds value even before the full adaptive arbitrator is implemented.
+Neural network policies (PPO, SAC, BC) always produce an output with no reliable uncertainty signal — a policy trained in open spaces will confidently command "fly forward" into an unseen obstacle configuration. Bayesian and ensemble methods can estimate uncertainty but add significant computational cost. Our HNSW Q-store provides confidence as a byproduct of its retrieval mechanism: the distance to the nearest neighbor in state space directly indicates familiarity. Close neighbors with many visits and consistent Q-values → high confidence → trust Q. Distant neighbors or few visits → low confidence → fall back to heuristic. This is not a separate uncertainty module — it emerges from the data structure itself.
 
 **3. Our pipeline parallels imitation learning, with episodic memory replacing the human demonstrator.**
-The standard imitation learning pipeline is: human demonstrations → behavioral cloning → RL fine-tuning. Our pipeline is: Q-store experiences → behavioral cloning → SAC refinement → adaptive arbitration. The structural parallel is exact — the difference is the source of initial knowledge. In IL, a human pilot provides demonstrations that encode implicit obstacle avoidance strategies. In our system, the Q-store accumulates successful experiences automatically through heuristic-guided exploration. This removes the human bottleneck (no pilot needed, no joystick, no recording sessions) while preserving the pipeline's strength: BC bridges discrete experiences to continuous policy, RL refines beyond the demonstration quality. The parent project validated this full pipeline for surface navigation; the drone project will test whether the same progression works for flight.
+The standard imitation learning pipeline is: human demonstrations → behavioral cloning → RL fine-tuning. Our pipeline is: Q-store experiences → behavioral cloning → SAC refinement → adaptive arbitration. The structural parallel is exact — the difference is the source of initial knowledge. In IL, a human pilot provides demonstrations that encode implicit obstacle avoidance strategies. In our system, the Q-store accumulates successful experiences automatically through heuristic-guided exploration. BC bridges discrete experiences to continuous policy, RL refines beyond the demonstration quality. The parent project validated this full pipeline for surface navigation; the drone project will test whether the same progression works for flight.
 
 **4. We target a different niche than peak-performance deep RL.**
 Swift trained for ~1 billion simulation steps on GPU clusters to achieve superhuman drone racing. Agile Autonomy required millions of steps with a privileged expert. These systems optimize for maximum performance in a known task distribution. Our system trains in hundreds of episodes on a single CPU and targets a different use case: environments that change, where the drone encounters novel obstacle configurations and must adapt without retraining. The trade-off is explicit — we sacrifice peak performance for adaptability, interpretability, and the ability to improve online. These are complementary niches, not competing ones: Swift wins races; our approach is designed for inspection, exploration, and deployment in unfamiliar environments where graceful degradation matters more than lap time.
 
 **5. Reactive systems (PX4) are our closest competitor — and our natural complement.**
-PX4 Avoidance and our heuristic component occupy the same niche: interpretable, reliable, no training required. The critical difference is learning. PX4's VFH+ planner will get stuck in the same U-trap every time — it has no mechanism to remember that "last time I escaped by going left." Our system starts with a comparable heuristic (potential field with tangential avoidance) and layers Q-learning on top. If we demonstrate that Q-store consistently improves over the heuristic baseline across obstacle configurations — particularly in trap scenarios where reactive methods fail — this is a direct argument for the hybrid approach. Current trap SR of 95% (with Q-store + heuristic) vs the heuristic's inherent inability to learn from trap failures provides initial evidence, though a controlled ablation (heuristic-only trap SR) is needed to quantify the improvement.
+PX4 Avoidance and our heuristic component occupy the same niche: interpretable, reliable, no training required. The critical difference is learning. PX4's VFH+ planner will get stuck in the same U-trap every time — it has no mechanism to remember that "last time I escaped by going left." Our system starts with a comparable heuristic (potential field with tangential avoidance) and layers Q-learning on top. If we demonstrate that Q-store consistently improves over the heuristic baseline across obstacle configurations — particularly in trap scenarios where reactive methods fail — this is a direct argument for the hybrid approach.
 
 **6. The two-store architecture with context-dependent feature weights is, to our knowledge, novel.**
 NEC and MFEC use a single memory store with uniform distance metrics. Our system maintains separate HNSW stores for different behavioral contexts (GO vs AVOID), each with different feature weights that emphasize the dimensions most relevant to that context — goal direction for navigation, obstacle rays for avoidance. This is a direct application of the parent project's four-store design (surface/free tactical + detach/direction strategic), validated by the improvement from single-store (v1) to two-store (v2) architecture. The principle — that the same state space requires different similarity metrics depending on behavioral context — may generalize beyond our specific application.
@@ -86,16 +86,16 @@ NEC and MFEC use a single memory store with uniform distance metrics. Our system
 The parent project validated the hybrid architecture for surface navigation. This drone project tests whether the same principles apply to free flight — a domain with faster dynamics, continuous 3D movement, and fundamentally different obstacle interactions. We formulate four specific hypotheses:
 
 **Hypothesis 1: Non-parametric memory resists catastrophic forgetting.**
-Neural network policies can degrade when fine-tuned on new environments. The HNSW Q-store is append-only: new experiences are added without modifying existing entries. The parent project demonstrated this during 2,000 adaptive episodes on an unseen object, where online Q-learning improved performance without degrading previously learned skills. Whether this holds for drone navigation with higher-dimensional state (28D vs 22D) and faster dynamics is an open question.
+Neural network policies can degrade when fine-tuned on new environments. The HNSW Q-store is append-only: new experiences are added without modifying existing entries. The parent project demonstrated this during 350 adaptive episodes on an unseen object, where online Q-learning improved performance without degrading previously learned skills. Whether this holds for drone navigation and faster dynamics is an open question.
 
 **Hypothesis 2: Confidence estimation enables graceful degradation.**
-Neural network policies have no reliable "I don't know" signal. The HNSW Q-store provides this naturally: distant nearest neighbors → low confidence → fall back to heuristic. The parent project showed that confidence-gated arbitration outperformed both Q-store alone and heuristic alone. Initial drone results show a related pattern — the system performs better with heuristic support than with Q-store alone — suggesting the same mechanism applies, though the planned adaptive arbitrator is needed to automate this balance.
+Neural network policies have no reliable "I don't know" signal. The HNSW Q-store provides this naturally: distant nearest neighbors → low confidence → fall back to heuristic. 
 
 **Hypothesis 3: Frame-invariant state representation enables transfer.**
-Domain randomization varies visual and physical parameters to make policies robust to sim-real gaps. Our body-frame state representation is an orthogonal, architectural approach: the policy operates on relative geometric features that are simulator-agnostic by construction. The parent project demonstrated this with 74% zero-shot transfer from trimesh to MuJoCo. The drone's 28D body-frame state follows the same principle. Whether this transfers to real drone sensors (IMU, depth camera) remains to be tested — we expect the two approaches to be complementary rather than competing.
+Domain randomization varies visual and physical parameters to make policies robust to sim-real gaps. Our body-frame state representation is an orthogonal, architectural approach: the policy operates on relative geometric features that are simulator-agnostic by construction.
 
 **Hypothesis 4: The hybrid pipeline generalizes across domains.**
-The parent project validated the full four-phase pipeline (Q-store → BC → SAC → arbitration) on surface navigation, achieving 91% average success. This drone project currently implements Phase 1 (Q-store + heuristic). If the remaining phases yield improvements consistent with the parent project, the full pipeline should significantly exceed Phase 1 baseline performance. This will be validated as each phase is implemented.
+The parent project validated the full four-phase pipeline (Q-store → BC → SAC → arbitration) on surface navigation, achieving 90+% average success. This drone project currently implements Phase 1 (Q-store + heuristic). If the remaining phases yield improvements consistent with the parent project, the full pipeline should significantly exceed Phase 1 baseline performance. This will be validated as each phase is implemented.
 
 **What we do NOT claim:**
 - We do not claim to outperform end-to-end deep RL on raw performance. Systems like Swift achieve superhuman agile flight; our approach prioritizes adaptability, interpretability, and graceful degradation over peak throughput.
@@ -108,9 +108,7 @@ This project implements the **first stage** of the hybrid RL pipeline, adapted f
 
 ```
 ✅ Phase 1: Episodic Memory (HNSW Q-store + heuristic blending)  ← current
-◻ Phase 2: Behavioral Cloning (distill successful Q-trajectories into SAC actor)
-◻ Phase 3: SAC Training (continuous actions with BC warm-start)
-◻ Phase 4: Adaptive Arbitration (confidence × track record → best source per step)
+◻ Phase 2: Behavioral Cloning (distill successful Q-trajectories into SAC actor), SAC Training (continuous actions with BC warm-start), Adaptive Arbitration (confidence × track record → best source per step)
 ```
 
 ## 2. Architecture
@@ -169,7 +167,7 @@ store = q_store_avoid if state[14] > 0.5 else q_store_go  # state[14] = flight_p
 
 ## 3. State Representation (28D)
 
-The state vector follows the same design principles as the parent project's 22D representation: all spatial features are computed in the **agent's body frame**, making the policy invariant to world orientation and enabling future sim-to-real transfer.
+The state vector follows the same design principles as the parent project: all spatial features are computed in the **agent's body frame**, making the policy invariant to world orientation and enabling future sim-to-real transfer.
 
 ### Base Features (14D)
 
@@ -207,17 +205,6 @@ ray_6 ←      DRONE      → ray_2
                ↓
             ray_4 (backward)
 ```
-
-### Comparison with Parent Project
-
-| Aspect | Surface Navigation (22D) | Drone Navigation (28D) |
-|--------|--------------------------|------------------------|
-| Goal info | position_error, rotation_error, distance | goal_direction_body, distance, altitude_error |
-| Surface context | normal, curvatures, on_object, depth | — (no surface) |
-| Obstacle context | path_blocked, alignment | path_blocked, nearest_obs, 8 rays, flight_phase |
-| Dynamics | — (quasi-static) | velocity, angular_velocity, speed |
-| Frame | Agent local frame | Body frame |
-| Transfer mechanism | Relative geometry | Relative geometry + body-frame dynamics |
 
 The drone state trades surface geometry features (normals, curvatures) for obstacle awareness (rays, nearest obstacle) and flight dynamics (velocity, angular rates) — reflecting the shift from surface crawling to free flight.
 
@@ -492,62 +479,21 @@ When stuck: random action probability increases progressively (15% → 50%), and
 
 ## 10. Results
 
-### Training (900 episodes, 3 stages)
-
-| Stage | SR | Collisions | Timeouts | Trap SR | SR (last 50) |
-|-------|:--:|:----------:|:--------:|:-------:|:------------:|
-| medium_with_obs | 74% | 28 | 50 | 91% | 64% |
-| far_dense_obs | 62% | 88 | 26 | 79% | 80% |
-| hardening_traps | 64% | 52 | 55 | 95% | 66% |
-| **Total** | **67%** | **168** | **131** | **95%** | — |
-
 ### Evaluation (unseen scenarios)
-Старое
-| Scenario | ε = 0.3 | ε = 0.1 |
-|----------|:-------:|:-------:|
-| eval_medium_with_obs | SR = 70%, col = 12% | SR = 43%, col = 9% |
-| eval_far_dense | SR = 61%, col = 14% | SR = 33%, col = 10% |
-
-
-С новым HNSW stroe 
 ============================================================
-EVALUATION SUMMARY
+EVALUATION SUMMARY ε = 0.1
 ============================================================
   eval_medium_with_obs          : SR=68% (68/100) col=13 tout=19
   eval_far_dense                : SR=58% (58/100) col=11 tout=31
   
-
-> **Epsilon sensitivity:** At ε = 0.3 (70% Q + 30% heuristic), the system performs best. At ε = 0.1 (90% Q), performance drops significantly — Q-store alone is not yet reliable enough. This mirrors the parent project's finding that the blend of Q-store and heuristic outperforms either alone, and motivates the planned adaptive arbitrator.
-
-### Q-Store Statistics
-
-| Metric | GO Store | AVOID Store |
-|--------|:--------:|:-----------:|
-| Points | 111K | 154K |
-| Update hit rate | 92% | 91% |
-| Visits (median) | 17 | 17 |
-| Q magnitude | 52 | 57 |
-| Q spread | 49 | 53 |
-| NN distance (median) | 0.32 | 0.33 |
-
 ---
 
 ## 11. Known Limitations
 
-### Q-Store Density
-
-With 900 training episodes, the stores contain ~265K points total. The median nearest-neighbor distance of 0.32 indicates sparse coverage of the 28D state space. The parent project's surface Q-stores achieved denser coverage through longer training — the same is expected here with 3000+ episodes.
-
-### Epsilon Sensitivity
-
-The large gap between ε = 0.3 (70% SR) and ε = 0.1 (43% SR) shows Q-store cannot yet operate independently. The adaptive arbitrator from the parent project — which dynamically adjusts source weights based on per-level track records — would address this by automatically increasing heuristic influence when Q underperforms.
-
 ### Trap Geometry
-
 Traps are built from discrete cylinders, not solid walls. The drone can sometimes slip between pillars. More realistic obstacle primitives (boxes, meshes) would improve trap fidelity.
 
 ### HER Limitation in Traps
-
 HER rewards progress toward the goal, but trap escape often requires initially moving **away** from the goal. The current HER does not reward this retreat phase — it relies on scripted demonstrations for trap knowledge. A two-level HER (reward escape progress, then goal progress) would close this gap.
 
 ---
@@ -563,13 +509,13 @@ Extract successful Q-learning trajectories → train SAC actor via supervised le
 Warm-start SAC from BC weights → refine with RL. Continuous actions should improve obstacle avoidance smoothness and goal approach precision.
 
 ### Phase 4: Adaptive Arbitration
-Per-step source selection: Q-store confidence × track record → choose Q, SAC, or heuristic. The parent project demonstrated 85.3% success with blend vs 72.2% with heuristic alone — the same complementarity is expected here.
+Per-step source selection: Q-store confidence × track record → choose Q, SAC, or heuristic.
 
 ### Automatic Demonstration Generation
 Replace hand-crafted waypoints with RRT path planning through procedurally generated traps. Combined with auto-harvesting of successful escape trajectories from training, this enables unlimited demonstration diversity without manual effort.
 
 ### Sim-to-Real Transfer
-The body-frame state representation is designed for transfer. A real drone needs only to provide the same 28D state vector from its sensors (IMU for velocity/angular rates, depth camera for obstacle rays, GPS/SLAM for goal direction). The parent project demonstrated 74% success on YCB objects in MuJoCo without retraining — the same transfer mechanism applies.
+The body-frame state representation is designed for transfer. A real drone needs only to provide the same 28D state vector from its sensors (IMU for velocity/angular rates, depth camera for obstacle rays, GPS/SLAM for goal direction).
 
 ## 13. Getting Started
 - modify src/hybrid_rl/configs/drone_vel_experiment.yaml
