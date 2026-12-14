@@ -106,7 +106,7 @@ class EnvAdapter(ABC):
 
     def has_sac(self) -> bool:
         """Whether SAC actor is available."""
-        return False
+        return self._sac_trainer is not None
 
     def get_sac_action(
         self, state: np.ndarray,

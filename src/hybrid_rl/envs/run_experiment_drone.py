@@ -28,6 +28,10 @@ from core.base_arbitrator import BaseArbitrator
 from core.base_adaptive_manager import BaseAdaptiveManager
 from drone.drone_env_adapter import DroneEnvAdapter
 
+import pickle
+from drone.drone_bc_trainer import DroneBCTransition, DroneBCTrainer
+import torch
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -397,7 +401,7 @@ def run_training_stage(
     stage_name = stage["name"]
     episodes = stage["episodes"]
     max_steps = config["rl_config"]["max_steps_per_goal"]
-    seed = config["seed"] + stage_idx * 10000
+    seed = config.get("train_seed", config["seed"]) + stage_idx * 10000
 
     logger.info(
         "\n%s\nSTAGE %d: %s (%d episodes)\n%s",
@@ -627,7 +631,9 @@ def run_training_stage(
 
     return controller
 
-
+# ═══════════════════════════════════════════════════════
+# Q Train
+# ═══════════════════════════════════════════════════════
 def train(config: dict):
     """Run all training stages sequentially."""
     log_cfg = config.get("logging", {})
@@ -703,10 +709,57 @@ def train(config: dict):
     return controller
 
 # ═══════════════════════════════════════════════════════
-# Evaluation
+# BC Collection helpers
 # ═══════════════════════════════════════════════════════
 
-def evaluate(config: dict):
+def _collect_bc_from_episode(
+    controller: DroneControllerVel,
+    episode_log: dict,
+    stage_name: str,
+    level: int = 0,
+    min_steps: int = 10,
+    max_steps: int = 3000,
+) -> list[DroneBCTransition]:
+    """Extract BC transitions from a successful episode."""
+    if episode_log["result"] != "goal_reached":
+        return []
+
+    transitions = controller._episode_transitions
+    if not transitions:
+        return []
+
+    n = len(transitions)
+    if n < min_steps or n > max_steps:
+        return []
+
+    bc_transitions = []
+    for i, tr in enumerate(transitions):
+        next_state = (
+            transitions[i + 1]["state"]
+            if i + 1 < n else None
+        )
+        bc_transitions.append(DroneBCTransition(
+            state=np.array(tr["state"], dtype=np.float32),
+            action=int(tr["action"]),
+            reward=float(tr["reward"]),
+            next_state=(
+                np.array(next_state, dtype=np.float32)
+                if next_state is not None else None
+            ),
+            done=(i == n - 1),
+            level=level,
+            stage_name=stage_name,
+        ))
+
+    return bc_transitions
+
+
+# ═══════════════════════════════════════════════════════
+# Evaluate with BC collection
+# ═══════════════════════════════════════════════════════
+
+def evaluate(config: dict, collect_bc: bool = False):
+    """Evaluate Q-store controller, optionally collect BC data."""
     log_cfg = config.get("logging", {})
     checkpoint_dir = Path(
         log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
@@ -716,9 +769,12 @@ def evaluate(config: dict):
     eval_seeds = config.get("eval_seeds", [44])
     max_steps = config["rl_config"]["max_steps_per_goal"]
 
-    # Build eval config
+    bc_cfg = config.get("bc_collection", {})
+    bc_min_steps = bc_cfg.get("min_success_steps", 10)
+    bc_max_steps = bc_cfg.get("max_success_steps", 3000)
+
     ctrl_cfg = build_controller_config(
-        config, eval_stages[0] if eval_stages else {}
+        config, eval_stages[0] if eval_stages else {},
     )
     ctrl_cfg["mode"] = "eval"
 
@@ -726,10 +782,7 @@ def evaluate(config: dict):
         str(checkpoint_dir), agent_id="drone_0",
         config=ctrl_cfg,
     )
-
-    # ── Force eval settings ──
     controller.mode = "eval"
-    # Reset counters for clean eval stats
     controller._total_episodes = 0
     controller._total_steps = 0
     controller._total_goals_reached = 0
@@ -738,7 +791,6 @@ def evaluate(config: dict):
         "out_of_bounds": 0, "timeout": 0,
     }
 
-    # ── Step logger ──
     if log_cfg.get("debug", False):
         log_dir = Path(log_cfg.get("output_dir", "results/drone_vel"))
         step_logger = StepLogger(
@@ -747,16 +799,6 @@ def evaluate(config: dict):
             enabled=True,
         )
         controller.set_step_logger(step_logger)
-        logger.info("Debug step logging ENABLED for eval")
-
-    logger.info(
-        "Eval controller: mode=%s, eval_epsilon=%.3f, "
-        "Q-store GO=%d, AVOID=%d points",
-        controller.mode,
-        controller.config.get("eval_epsilon", 0.02),
-        controller.q_store_go.next_id,
-        controller.q_store_avoid.next_id,
-    )
 
     env = PyBulletDroneEnv(
         render=config.get("render", False),
@@ -769,20 +811,22 @@ def evaluate(config: dict):
     )
 
     all_results = {}
+    all_bc_transitions: dict[str, list[DroneBCTransition]] = {}
 
     for stage in eval_stages:
         stage_name = stage["name"]
         episodes = stage.get("episodes", 100)
 
         logger.info(
-            "Evaluating: %s (%d episodes)", stage_name, episodes
+            "Evaluating: %s (%d episodes, collect_bc=%s)",
+            stage_name, episodes, collect_bc,
         )
 
         results = []
+        stage_bc: list[DroneBCTransition] = []
 
         for seed in eval_seeds:
             for ep in range(1, episodes + 1):
-                # Snapshot counts before episode
                 prev_counts = dict(controller._termination_counts)
 
                 episode_log = run_episode(
@@ -792,12 +836,21 @@ def evaluate(config: dict):
                 result = episode_log["result"]
                 results.append(result)
 
+                # Collect BC from successful episodes
+                if collect_bc and result == "goal_reached":
+                    bc_trans = _collect_bc_from_episode(
+                        controller, episode_log, stage_name,
+                        level=0,
+                        min_steps=bc_min_steps,
+                        max_steps=bc_max_steps,
+                    )
+                    stage_bc.extend(bc_trans)
+
                 status = "✅" if result == "goal_reached" else "❌"
                 sr_so_far = sum(
                     1 for r in results if r == "goal_reached"
                 ) / len(results)
 
-                # Print every episode
                 print(
                     f"  [{stage_name}] seed={seed} "
                     f"Ep {ep:3d}/{episodes} {status} "
@@ -807,6 +860,7 @@ def evaluate(config: dict):
                     f"steps: {episode_log['total_steps']:5d} | "
                     f"reward: {episode_log['reward']:+7.1f} | "
                     f"SR={sr_so_far:.0%}"
+                    + (f" | bc={len(stage_bc)}" if collect_bc else "")
                 )
 
         successes = sum(1 for r in results if r == "goal_reached")
@@ -816,18 +870,22 @@ def evaluate(config: dict):
             "success_rate": round(sr, 3),
             "successes": successes,
             "total": total,
-            "collisions": sum(
-                1 for r in results if r == "collision"
-            ),
-            "timeouts": sum(
-                1 for r in results if r == "timeout"
-            ),
+            "collisions": sum(1 for r in results if r == "collision"),
+            "timeouts": sum(1 for r in results if r == "timeout"),
         }
+
+        if collect_bc:
+            all_bc_transitions[stage_name] = stage_bc
+            logger.info(
+                "%s: %d BC transitions from %d successes",
+                stage_name, len(stage_bc), successes,
+            )
 
         print(
             f"\n{'─'*40}\n"
-            f"{stage_name}: {successes}/{total} ({sr:.0%})\n"
-            f"{'─'*40}"
+            f"{stage_name}: {successes}/{total} ({sr:.0%})"
+            + (f" | bc_transitions={len(stage_bc)}" if collect_bc else "")
+            + f"\n{'─'*40}"
         )
 
     # Summary
@@ -846,13 +904,1053 @@ def evaluate(config: dict):
     with (log_dir / "eval_results.json").open("w") as f:
         json.dump(all_results, f, indent=2)
 
+    # Save BC data per stage
+    if collect_bc:
+        bc_dir = log_dir / "bc_per_stage"
+        bc_dir.mkdir(parents=True, exist_ok=True)
+        for stage_name, bc_trans in all_bc_transitions.items():
+            if bc_trans:
+                bc_path = bc_dir / f"bc_qstore_{stage_name}.pkl"
+                with bc_path.open("wb") as f:
+                    pickle.dump(bc_trans, f)
+                logger.info(
+                    "Saved %d BC transitions to %s",
+                    len(bc_trans), bc_path,
+                )
+
     env.close()
     return all_results
+
+
+# ═══════════════════════════════════════════════════════
+# Heuristic Evaluate with BC collection
+# ═══════════════════════════════════════════════════════
+
+def heur_evaluate(config: dict):
+    """Evaluate with pure heuristic (epsilon=1.0), collect BC data."""
+    log_cfg = config.get("logging", {})
+    checkpoint_dir = Path(
+        log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
+    ) / "final"
+
+    eval_stages = config.get("eval_stages", [])
+    eval_seeds = config.get("eval_seeds", [44])
+    max_steps = config["rl_config"]["max_steps_per_goal"]
+
+    bc_cfg = config.get("bc_collection", {})
+    bc_min_steps = bc_cfg.get("min_success_steps", 10)
+    bc_max_steps = bc_cfg.get("max_success_steps", 3000)
+
+    # Force heuristic: epsilon=1.0 means 100% heuristic blend
+    ctrl_cfg = build_controller_config(
+        config, eval_stages[0] if eval_stages else {},
+    )
+    ctrl_cfg["mode"] = "eval"
+    ctrl_cfg["eval_epsilon"] = 1.0  # pure heuristic
+
+    controller = DroneControllerVel.load(
+        str(checkpoint_dir), agent_id="drone_0",
+        config=ctrl_cfg,
+    )
+    controller.mode = "eval"
+    controller._total_episodes = 0
+    controller._total_steps = 0
+    controller._total_goals_reached = 0
+    controller._termination_counts = {
+        "goal_reached": 0, "collision": 0,
+        "out_of_bounds": 0, "timeout": 0,
+    }
+
+    logger.info(
+        "Heuristic eval: eval_epsilon=%.2f (pure heuristic)",
+        ctrl_cfg["eval_epsilon"],
+    )
+
+    env = PyBulletDroneEnv(
+        render=config.get("render", False),
+        flight_dome_size=config["flight_dome_size"],
+        max_steps=max_steps,
+        goal_reach_distance=ctrl_cfg["goal_reach_distance"],
+        initial_altitude=config["initial_altitude"],
+        ctrl_freq=config["ctrl_freq"],
+        pyb_freq=config["pyb_freq"],
+    )
+
+    all_results = {}
+    all_bc_transitions: dict[str, list[DroneBCTransition]] = {}
+
+    for stage in eval_stages:
+        stage_name = stage["name"]
+        episodes = stage.get("episodes", 100)
+
+        logger.info(
+            "Heuristic eval: %s (%d episodes)",
+            stage_name, episodes,
+        )
+
+        results = []
+        stage_bc: list[DroneBCTransition] = []
+
+        for seed in eval_seeds:
+            for ep in range(1, episodes + 1):
+                episode_log = run_episode(
+                    env, controller, stage, ep, seed, max_steps,
+                )
+
+                result = episode_log["result"]
+                results.append(result)
+
+                if result == "goal_reached":
+                    bc_trans = _collect_bc_from_episode(
+                        controller, episode_log, stage_name,
+                        level=0,
+                        min_steps=bc_min_steps,
+                        max_steps=bc_max_steps,
+                    )
+                    stage_bc.extend(bc_trans)
+
+                status = "✅" if result == "goal_reached" else "❌"
+                sr_so_far = sum(
+                    1 for r in results if r == "goal_reached"
+                ) / len(results)
+
+                print(
+                    f"  [HEUR {stage_name}] seed={seed} "
+                    f"Ep {ep:3d}/{episodes} {status} "
+                    f"{result:15s} | "
+                    f"dist: {episode_log['start_distance']:.1f}"
+                    f"→{episode_log['final_distance']:.2f}m | "
+                    f"steps: {episode_log['total_steps']:5d} | "
+                    f"SR={sr_so_far:.0%} | bc={len(stage_bc)}"
+                )
+
+        successes = sum(1 for r in results if r == "goal_reached")
+        total = len(results)
+        sr = successes / max(total, 1)
+        all_results[stage_name] = {
+            "success_rate": round(sr, 3),
+            "successes": successes,
+            "total": total,
+            "collisions": sum(1 for r in results if r == "collision"),
+            "timeouts": sum(1 for r in results if r == "timeout"),
+            "bc_transitions": len(stage_bc),
+        }
+
+        all_bc_transitions[stage_name] = stage_bc
+
+        print(
+            f"\n{'─'*40}\n"
+            f"HEUR {stage_name}: {successes}/{total} ({sr:.0%}) "
+            f"| bc={len(stage_bc)}\n"
+            f"{'─'*40}"
+        )
+
+    # Save results
+    log_dir = Path(log_cfg.get("output_dir", "results/drone_vel"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with (log_dir / "heur_eval_results.json").open("w") as f:
+        json.dump(all_results, f, indent=2)
+
+    # Save BC data
+    bc_dir = log_dir / "bc_per_stage"
+    bc_dir.mkdir(parents=True, exist_ok=True)
+    for stage_name, bc_trans in all_bc_transitions.items():
+        if bc_trans:
+            bc_path = bc_dir / f"bc_heuristic_{stage_name}.pkl"
+            with bc_path.open("wb") as f:
+                pickle.dump(bc_trans, f)
+            logger.info(
+                "Saved %d heuristic BC transitions to %s",
+                len(bc_trans), bc_path,
+            )
+
+    # Summary
+    print(f"\n{'='*60}")
+    print("HEURISTIC EVALUATION SUMMARY")
+    print(f"{'='*60}")
+    total_bc = 0
+    for name, res in all_results.items():
+        total_bc += res.get("bc_transitions", 0)
+        print(
+            f"  {name:30s}: SR={res['success_rate']:.0%} "
+            f"({res['successes']}/{res['total']}) "
+            f"bc={res.get('bc_transitions', 0)}"
+        )
+    print(f"  Total BC transitions: {total_bc}")
+
+    env.close()
+    return all_results
+
+
+# ═══════════════════════════════════════════════════════
+# BC Training
+# ═══════════════════════════════════════════════════════
+
+def train_bc(config: dict):
+    """Train BC model from collected eval transitions."""
+    log_cfg = config.get("logging", {})
+    log_dir = Path(log_cfg.get("output_dir", "results/drone_vel"))
+    checkpoint_dir = Path(
+        log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
+    )
+
+    bc_cfg = config.get("bc_training", {})
+    bc_dir = log_dir / "bc_per_stage"
+
+    if not bc_dir.exists():
+        logger.error(
+            "bc_per_stage/ not found at %s. "
+            "Run do_eval and do_heur_eval first.",
+            bc_dir,
+        )
+        return None
+
+    # ── Load transitions ──
+    heuristic_transitions: list[DroneBCTransition] = []
+    qstore_transitions: list[DroneBCTransition] = []
+
+    for pkl_path in sorted(bc_dir.glob("bc_heuristic_*.pkl")):
+        with pkl_path.open("rb") as f:
+            trans = pickle.load(f)
+        heuristic_transitions.extend(trans)
+        logger.info(
+            "Loaded heuristic BC: %s (%d transitions)",
+            pkl_path.stem, len(trans),
+        )
+
+    for pkl_path in sorted(bc_dir.glob("bc_qstore_*.pkl")):
+        with pkl_path.open("rb") as f:
+            trans = pickle.load(f)
+        qstore_transitions.extend(trans)
+        logger.info(
+            "Loaded Q-store BC: %s (%d transitions)",
+            pkl_path.stem, len(trans),
+        )
+
+    # ── Mix ──
+    q_store_fraction = bc_cfg.get("bc_q_store_fraction", 0.3)
+    max_q = int(len(heuristic_transitions) * q_store_fraction)
+
+    if len(qstore_transitions) > max_q:
+        indices = np.random.permutation(
+            len(qstore_transitions)
+        )[:max_q]
+        qstore_used = [qstore_transitions[i] for i in indices]
+    else:
+        qstore_used = qstore_transitions
+
+    all_transitions = heuristic_transitions + qstore_used
+    np.random.shuffle(all_transitions)
+
+    logger.info(
+        "BC data: %d heuristic + %d Q-store (%.0f%%) = %d total",
+        len(heuristic_transitions),
+        len(qstore_used),
+        q_store_fraction * 100,
+        len(all_transitions),
+    )
+
+    if not all_transitions:
+        logger.error("No BC transitions available")
+        return None
+
+    # ── Train ──
+    trainer = DroneBCTrainer(
+        state_dim=28,
+        num_actions=config["rl_config"].get("num_actions", 13),
+        hidden_dim=bc_cfg.get("hidden_dim", 256),
+        lr=bc_cfg.get("lr", 1e-3),
+        batch_size=bc_cfg.get("batch_size", 256),
+        patience=bc_cfg.get("patience", 20),
+    )
+
+    trainer.train(
+        all_transitions,
+        num_epochs=bc_cfg.get("num_epochs", 200),
+    )
+
+    # ── Save ──
+    bc_model_dir = str(checkpoint_dir / "bc_model")
+    trainer.save(bc_model_dir)
+
+    # Save BC data for SAC
+    bc_data_path = checkpoint_dir / "bc_model" / "bc_data.pkl"
+    with bc_data_path.open("wb") as f:
+        pickle.dump(all_transitions, f)
+    logger.info(
+        "BC data saved: %d transitions to %s",
+        len(all_transitions), bc_data_path,
+    )
+
+    # Stats
+    stats = trainer.get_training_stats(all_transitions)
+    stats_path = log_dir / "bc_train_results.json"
+    with stats_path.open("w") as f:
+        json.dump(stats, f, indent=2, cls=NumpyEncoder)
+
+    logger.info(
+        "BC training complete: val_acc=%.3f, "
+        "%d transitions, saved to %s",
+        stats["val_accuracy"],
+        stats["total_transitions"],
+        bc_model_dir,
+    )
+
+    return trainer
+
+
+# ═══════════════════════════════════════════════════════
+# SAC Training (online with BC warm-start)
+# ═══════════════════════════════════════════════════════
+
+def train_sac(config: dict):
+    """Train SAC online in PyBulletDroneEnv with BC warm-start."""
+    from drone.drone_sac_trainer import DroneSACTrainer
+    import torch
+
+    log_cfg = config.get("logging", {})
+    checkpoint_dir = Path(
+        log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
+    )
+    log_dir = Path(log_cfg.get("output_dir", "results/drone_vel"))
+
+    sac_cfg = config.get("sac_training", {})
+    sac_save_dir = checkpoint_dir / "sac_trained"
+    sac_save_dir.mkdir(parents=True, exist_ok=True)
+
+    sac_log_dir = log_dir / "sac_training"
+    sac_log_dir.mkdir(parents=True, exist_ok=True)
+
+    rl_cfg = config["rl_config"]
+    max_steps = rl_cfg["max_steps_per_goal"]
+
+    # ── Create SAC trainer ──
+    trainer = DroneSACTrainer(
+        state_dim=28,
+        num_actions=rl_cfg.get("num_actions", 13),
+        hidden_dim=sac_cfg.get("hidden_dim", 256),
+        gamma=sac_cfg.get("gamma", 0.95),
+        batch_size=sac_cfg.get("batch_size", 256),
+        buffer_capacity=sac_cfg.get("buffer_capacity", 1_000_000),
+        bc_buffer_capacity=sac_cfg.get("bc_buffer_capacity", 50_000),
+        elite_buffer_capacity=sac_cfg.get("elite_buffer_capacity", 100_000),
+        lr_actor=sac_cfg.get("lr_actor", 3e-4),
+        lr_critic=sac_cfg.get("lr_critic", 3e-4),
+        lr_alpha=sac_cfg.get("lr_alpha", 3e-4),
+    )
+
+    # ── BC warm-start ──
+    bc_model_dir = str(checkpoint_dir / "bc_model")
+    bc_data_path = str(checkpoint_dir / "bc_model" / "bc_data.pkl")
+
+    if Path(bc_model_dir).exists() and Path(bc_data_path).exists():
+        trainer.load_bc(
+            bc_model_dir=bc_model_dir,
+            bc_data_path=bc_data_path,
+            bc_lambda_init=sac_cfg.get("bc_lambda_init", 5.0),
+            bc_lambda_min=sac_cfg.get("bc_lambda_min", 0.5),
+        )
+    else:
+        logger.warning(
+            "BC model not found at %s, training SAC from scratch",
+            bc_model_dir,
+        )
+
+    # ── Training config ──
+    sac_stages = sac_cfg.get("stages", [])
+    if not sac_stages:
+        logger.error("No sac_training.stages defined")
+        return None
+
+    use_cql = sac_cfg.get("use_cql", True)
+    cql_alpha = sac_cfg.get("cql_alpha", 1.0)
+    actor_warmup = sac_cfg.get("actor_warmup_episodes", 200)
+    eval_every = sac_cfg.get("eval_every", 200)
+    eval_episodes = sac_cfg.get("eval_episodes", 50)
+    update_every = sac_cfg.get("update_every", 4)
+    save_every = sac_cfg.get("save_every", 500)
+    print_every = sac_cfg.get("print_every", 50)
+
+    sac_seed = config.get("sac_seed", config["seed"] + 100)
+
+    # ── Best model tracking ──
+    total_episodes_done = 0
+    best_eval_sr = 0.0
+    best_state_dict = None
+    best_critic_dict = None
+    best_critic_target_dict = None
+    best_extra = None
+
+    all_stage_summaries = []
+    t_total = time.time()
+
+    logger.info(
+        "SAC training: %d stages, BC lambda=%.1f→%.1f, "
+        "CQL=%s (alpha=%.1f), actor_warmup=%d, seed=%d",
+        len(sac_stages),
+        trainer.bc_lambda_init,
+        trainer.bc_lambda_min,
+        use_cql, cql_alpha, actor_warmup, sac_seed,
+    )
+
+    from drone.drone_sac_trainer import RewardNormalizer
+    reward_normalizer = RewardNormalizer(clip=5.0)
+    sac_max_steps = sac_cfg.get("max_steps_per_episode", 2000)
+    
+    # ══════════════════════════════════════════════════
+    # Stage loop
+    # ══════════════════════════════════════════════════
+    for stage_idx, stage in enumerate(sac_stages):
+        stage_name = stage["name"]
+        episodes = stage["episodes"]
+
+        logger.info(
+            "\n%s\nSAC STAGE %d: %s (%d episodes)\n%s",
+            "=" * 60, stage_idx, stage_name, episodes, "=" * 60,
+        )
+
+        # BC decay for this stage
+        est_steps_per_ep = max_steps // 3
+        est_updates_per_ep = est_steps_per_ep // update_every
+        warmup_remaining = max(
+            actor_warmup - total_episodes_done, 0,
+        )
+        active_episodes = max(episodes - warmup_remaining, 1)
+        est_actor_updates = max(
+            active_episodes * est_updates_per_ep // 10, 1,
+        )
+        trainer.setup_bc_decay(est_actor_updates)
+
+        # Environment
+        ctrl_cfg = build_controller_config(config, stage)
+        env = PyBulletDroneEnv(
+            render=config.get("render", False),
+            flight_dome_size=config["flight_dome_size"],
+            max_steps=max_steps,
+            goal_reach_distance=ctrl_cfg["goal_reach_distance"],
+            initial_altitude=config["initial_altitude"],
+            ctrl_freq=config["ctrl_freq"],
+            pyb_freq=config["pyb_freq"],
+        )
+
+        # Controller for state computation
+        controller = DroneControllerVel(
+            agent_id="sac_train",
+            config={**rl_cfg, "mode": "eval"},
+        )
+
+        np.random.seed(sac_seed + stage_idx * 10000)
+
+        # ── Per-stage tracking ──
+        stage_logs: list[dict] = []
+        eval_log: list[dict] = []
+        rolling = deque(maxlen=50)
+        stage_goals = 0
+        t_start = time.time()
+        steps_since_update = 0
+
+        # ══════════════════════════════════════════════
+        # Episode loop
+        # ══════════════════════════════════════════════
+        for ep in range(1, episodes + 1):
+            total_episodes_done += 1
+
+            sensor_data = env.reset()
+            pos = np.array(sensor_data["position"])
+
+            goal_pose = generate_goal(
+                stage, ep, pos, env._dome_size,
+                sac_seed + stage_idx * 10000,
+            )
+            obstacles = generate_obstacles(
+                stage, ep, pos, goal_pose[:3],
+                sac_seed + stage_idx * 10000,
+            )
+            env.set_goal(goal_pose)
+            env.spawn_obstacles(obstacles)
+
+            sensor_data = env.get_sensor_data()
+            start_dist = float(sensor_data["distance_to_goal"])
+            controller.set_new_goal(goal_pose, pos)
+
+            prev_state_norm = None
+            prev_action = None
+            ep_reward = 0.0
+            ep_steps = 0
+            termination = "timeout"
+            success = False
+
+            # ── Step loop ──
+            for step in range(sac_max_steps):
+                state = controller._compute_state(sensor_data)
+                state_norm = trainer.normalize_state(state)
+
+                # SAC action
+                state_t = torch.FloatTensor(
+                    state_norm.astype(np.float32),
+                ).unsqueeze(0)
+                with torch.no_grad():
+                    action, _, _ = trainer.actor.sample(state_t)
+                action_idx = int(action[0].item())
+
+                # Store previous transition
+                if prev_state_norm is not None:
+                    prev_reward = float(
+                        controller._episode_transitions[-1]["reward"]
+                        if controller._episode_transitions
+                        else 0.0
+                    )
+                    norm_reward = reward_normalizer.normalize(
+                        prev_reward,
+                    )
+                    trainer.buffer.add(
+                        state=prev_state_norm,
+                        action=prev_action,
+                        reward=norm_reward,
+                        next_state=state_norm,
+                        done=False,
+                    )
+
+                # Execute
+                sensor_data = env.step_discrete(
+                    action_idx, controller.action_space,
+                )
+
+                # Controller tracks for reward
+                controller.update_only(
+                    np.array(sensor_data["position"]),
+                    sensor_data, action_idx,
+                    "sac", "sac_training",
+                )
+
+                prev_state_norm = state_norm.copy()
+                prev_action = action_idx
+                ep_steps = step + 1
+
+                # SAC update
+                steps_since_update += 1
+                if (
+                    steps_since_update >= update_every
+                    and trainer.buffer.online_size
+                    >= trainer.batch_size
+                ):
+                    actor_active = (
+                        total_episodes_done >= actor_warmup
+                    )
+                    trainer.update_step(
+                        use_cql=use_cql,
+                        cql_alpha=cql_alpha,
+                        actor_warmup=(
+                            0 if actor_active else 999999
+                        ),
+                        online_ratio=0.5,
+                        bc_ratio=0.25,
+                        elite_ratio=0.25,
+                    )
+                    steps_since_update = 0
+
+                # Termination
+                done, termination = (
+                    controller._check_termination(sensor_data)
+                )
+                if done:
+                    break
+
+            # Terminal transition
+            if prev_state_norm is not None:
+                terminal_state = controller._compute_state(
+                    sensor_data,
+                )
+                terminal_norm = trainer.normalize_state(
+                    terminal_state,
+                )
+                terminal_reward = float(
+                    controller._episode_transitions[-1]["reward"]
+                    if controller._episode_transitions
+                    else 0.0
+                )
+                norm_terminal_reward = reward_normalizer.normalize(
+                    terminal_reward,
+                )
+                trainer.buffer.add(
+                    state=prev_state_norm,
+                    action=prev_action,
+                    reward=norm_terminal_reward,
+                    next_state=terminal_norm,
+                    done=True,
+                )
+
+            if termination is None:
+                termination = "timeout"
+            success = (termination == "goal_reached")
+            # Elite: add successful episode transitions
+            if success and controller._episode_transitions:
+                transitions = controller._episode_transitions
+                n_tr = len(transitions)
+                for i, tr in enumerate(transitions):
+                    tr_state = trainer.normalize_state(
+                        np.array(tr["state"], dtype=np.float32),
+                    )
+                    tr_reward = reward_normalizer.normalize(
+                        float(tr["reward"]),
+                    )
+                    if i + 1 < n_tr:
+                        tr_next = trainer.normalize_state(
+                            np.array(
+                                transitions[i + 1]["state"],
+                                dtype=np.float32,
+                            ),
+                        )
+                        tr_done = False
+                    else:
+                        tr_next = terminal_norm
+                        tr_done = True
+
+                    trainer.buffer.add_elite(
+                        state=tr_state,
+                        action=int(tr["action"]),
+                        reward=tr_reward,
+                        next_state=tr_next,
+                        done=tr_done,
+                    )
+                    
+            if success:
+                stage_goals += 1
+            rolling.append(1 if success else 0)
+            sr = sum(rolling) / len(rolling)
+            ep_reward = controller._episode_reward
+
+            final_dist = float(sensor_data["distance_to_goal"])
+
+            buf_stats = trainer.buffer.get_stats()
+            f"buf={buf_stats['online_size']}"
+            f"+{buf_stats['bc_size']}bc"
+            f"+{buf_stats['elite_size']}el | "
+            f"r_norm={reward_normalizer.get_stats()['mean']:+.1f}"
+            f"±{reward_normalizer.get_stats()['std']:.1f} | "
+
+            # ── Episode log ──
+            ep_log = {
+                "episode": total_episodes_done,
+                "stage": stage_name,
+                "stage_ep": ep,
+                "success": success,
+                "termination": termination,
+                "steps": ep_steps,
+                "reward": round(ep_reward, 2),
+                "start_distance": round(start_dist, 4),
+                "final_distance": round(final_dist, 4),
+                "alpha": round(trainer.alpha, 4),
+                "bc_lambda": round(trainer.bc_lambda, 4),
+                "buffer_size": len(trainer.buffer),
+                "total_updates": trainer.total_updates,
+                "actor_active": total_episodes_done >= actor_warmup,
+                "buffer_online": buf_stats["online_size"],
+                "buffer_bc": buf_stats["bc_size"],
+                "buffer_elite": buf_stats["elite_size"],
+                "reward_norm_mean": round(
+                    reward_normalizer.mean, 2,
+                ),
+                "reward_norm_std": round(
+                    np.sqrt(max(reward_normalizer.var, 0)), 2,
+                ),
+            }
+            stage_logs.append(ep_log)
+
+            # ── Print ──
+            if ep % print_every == 0:
+                elapsed = time.time() - t_start
+                buf_stats = trainer.buffer.get_stats()
+                print(
+                    f"[SAC {stage_name}] "
+                    f"Ep {ep:4d}/{episodes} "
+                    f"{'✅' if success else '❌'} "
+                    f"{termination:15s} | "
+                    f"dist: {start_dist:.1f}"
+                    f"→{final_dist:.2f}m | "
+                    f"steps={ep_steps:5d} "
+                    f"reward={ep_reward:+7.1f} | "
+                    f"SR50={sr:.0%} "
+                    f"goals={stage_goals}/{ep} | "
+                    f"α={trainer.alpha:.3f} "
+                    f"bc={trainer.bc_lambda:.3f} "
+                    f"buf={buf_stats['online_size']}"
+                    f"+{buf_stats['bc_size']}bc"
+                    f"+{buf_stats['elite_size']}el | "
+                    f"r_norm={reward_normalizer.get_stats()['mean']:+.1f}"
+                    f"±{reward_normalizer.get_stats()['std']:.1f} | "
+                    f"{elapsed:.0f}s"
+                )
+
+            # ── Periodic eval ──ы
+            if (
+                ep % eval_every == 0
+                and total_episodes_done >= actor_warmup
+            ):
+                eval_sr = _eval_sac_quick(
+                    config, trainer, num_episodes=eval_episodes, eval_stage=stage,
+                )
+                eval_entry = {
+                    "episode": total_episodes_done,
+                    "stage": stage_name,
+                    "eval_sr": round(eval_sr, 4),
+                    "best_sr": round(best_eval_sr, 4),
+                    "alpha": round(trainer.alpha, 4),
+                    "bc_lambda": round(trainer.bc_lambda, 4),
+                }
+                eval_log.append(eval_entry)
+
+                logger.info(
+                    "SAC eval at ep %d: SR=%.1f%% (best=%.1f%%)",
+                    total_episodes_done,
+                    eval_sr * 100,
+                    best_eval_sr * 100,
+                )
+
+                if eval_sr > best_eval_sr:
+                    best_eval_sr = eval_sr
+                    best_state_dict = {
+                        k: v.clone()
+                        for k, v in trainer.actor.state_dict().items()
+                    }
+                    best_critic_dict = {
+                        k: v.clone()
+                        for k, v in trainer.critic.state_dict().items()
+                    }
+                    best_critic_target_dict = {
+                        k: v.clone()
+                        for k, v
+                        in trainer.critic_target.state_dict().items()
+                    }
+                    best_extra = {
+                        "total_updates": trainer.total_updates,
+                        "bc_lambda": trainer.bc_lambda,
+                        "log_alpha": trainer.log_alpha.detach().clone(),
+                        "eval_sr": eval_sr,
+                        "episode": total_episodes_done,
+                    }
+                    trainer.save(str(sac_save_dir / "best"))
+                    logger.info(
+                        "New best SAC: SR=%.1f%%",
+                        eval_sr * 100,
+                    )
+
+            # ── Periodic save ──
+            if ep % save_every == 0:
+                trainer.save(str(sac_save_dir / "latest"))
+
+        # ══════════════════════════════════════════════
+        # Stage summary
+        # ══════════════════════════════════════════════
+        stage_sr = stage_goals / max(episodes, 1)
+        stage_collisions = sum(
+            1 for l in stage_logs
+            if l["termination"] == "collision"
+        )
+        stage_timeouts = sum(
+            1 for l in stage_logs
+            if l["termination"] == "timeout"
+        )
+        stage_elapsed = time.time() - t_start
+
+        stage_summary = {
+            "stage_name": stage_name,
+            "stage_index": stage_idx,
+            "episodes": episodes,
+            "total_goals": stage_goals,
+            "success_rate": round(stage_sr, 3),
+            "collisions": stage_collisions,
+            "timeouts": stage_timeouts,
+            "avg_reward": round(
+                sum(l["reward"] for l in stage_logs)
+                / max(episodes, 1), 1,
+            ),
+            "avg_steps": round(
+                sum(l["steps"] for l in stage_logs)
+                / max(episodes, 1), 1,
+            ),
+            "final_alpha": round(trainer.alpha, 4),
+            "final_bc_lambda": round(trainer.bc_lambda, 4),
+            "buffer_size": len(trainer.buffer),
+            "total_updates": trainer.total_updates,
+            "best_eval_sr": round(best_eval_sr, 4),
+            "time_seconds": round(stage_elapsed, 1),
+            "sr_last_50": round(
+                sum(rolling) / max(len(rolling), 1), 3,
+            ),
+            "eval_history": eval_log,
+        }
+        all_stage_summaries.append(stage_summary)
+
+        # Save per-stage files
+        stage_log_dir = sac_log_dir / stage_name
+        stage_log_dir.mkdir(parents=True, exist_ok=True)
+
+        with (stage_log_dir / "episode_log.json").open("w") as f:
+            json.dump(stage_logs, f, indent=2, cls=NumpyEncoder)
+
+        with (stage_log_dir / "eval_log.json").open("w") as f:
+            json.dump(eval_log, f, indent=2, cls=NumpyEncoder)
+
+        with (stage_log_dir / "stage_summary.json").open("w") as f:
+            json.dump(stage_summary, f, indent=2, cls=NumpyEncoder)
+
+        env.close()
+
+        print(
+            f"\n{'─'*60}\n"
+            f"SAC stage '{stage_name}': "
+            f"{stage_goals}/{episodes} ({stage_sr:.0%}) | "
+            f"col={stage_collisions} tout={stage_timeouts} | "
+            f"best_eval={best_eval_sr:.0%} | "
+            f"α={trainer.alpha:.3f} bc={trainer.bc_lambda:.3f} | "
+            f"{stage_elapsed:.0f}s\n"
+            f"{'─'*60}\n"
+        )
+
+    # ══════════════════════════════════════════════════
+    # Restore best model
+    # ══════════════════════════════════════════════════
+    if best_state_dict is not None:
+        trainer.actor.load_state_dict(best_state_dict)
+        trainer.critic.load_state_dict(best_critic_dict)
+        trainer.critic_target.load_state_dict(
+            best_critic_target_dict,
+        )
+        trainer.total_updates = best_extra["total_updates"]
+        trainer.bc_lambda = best_extra["bc_lambda"]
+        trainer.log_alpha = torch.tensor(
+            best_extra["log_alpha"].item(),
+            requires_grad=True,
+        )
+        logger.info(
+            "Restored best SAC (eval_sr=%.1f%% at ep %d)",
+            best_extra["eval_sr"] * 100,
+            best_extra["episode"],
+        )
+    else:
+        logger.info("No eval checkpoint — keeping last model")
+
+    # ── Final save (best model) ──
+    trainer.save(str(sac_save_dir / "final"))
+    trainer.save(str(sac_save_dir / "latest"))
+
+    total_time = time.time() - t_total
+
+    # ── Summary table ──
+    print(f"\n{'='*70}")
+    print("SAC TRAINING COMPLETE")
+    print(f"{'='*70}")
+    print(
+        f"{'Stage':<20s} {'SR':>6s} {'Goals':>8s} "
+        f"{'Col':>5s} {'Tout':>5s} {'AvgR':>7s} "
+        f"{'BestEval':>9s} {'Time':>6s}"
+    )
+    print("─" * 70)
+    for ss in all_stage_summaries:
+        print(
+            f"{ss['stage_name']:<20s} "
+            f"{ss['success_rate']:>5.0%} "
+            f"{ss['total_goals']:>4d}/{ss['episodes']:<4d}"
+            f"{ss['collisions']:>5d} "
+            f"{ss['timeouts']:>5d} "
+            f"{ss['avg_reward']:>+7.0f} "
+            f"{ss['best_eval_sr']:>8.0%} "
+            f"{ss['time_seconds']:>5.0f}s"
+        )
+    print("─" * 70)
+    print(f"Total: {total_episodes_done} episodes in {total_time:.0f}s")
+    print(f"Best eval SR: {best_eval_sr:.1%}")
+    if best_extra:
+        print(f"Best model from episode: {best_extra['episode']}")
+    print(f"Model: {sac_save_dir}/")
+
+    # ── Save overall summary ──
+    training_summary = {
+        "total_episodes": total_episodes_done,
+        "total_time": round(total_time, 1),
+        "best_eval_sr": round(best_eval_sr, 4),
+        "best_eval_episode": (
+            best_extra["episode"] if best_extra else None
+        ),
+        "final_stats": trainer.get_stats(),
+        "stages": all_stage_summaries,
+    }
+    with (sac_log_dir / "training_summary.json").open("w") as f:
+        json.dump(training_summary, f, indent=2, cls=NumpyEncoder)
+
+    logger.info(
+        "SAC training complete: %d episodes in %.0fs, "
+        "best_eval=%.1f%%, saved to %s",
+        total_episodes_done, total_time,
+        best_eval_sr * 100, sac_save_dir,
+    )
+
+    return trainer
+
+
+def _eval_sac_quick(
+    config: dict,
+    sac_trainer,
+    num_episodes: int = 50,
+    seed: int = 9999,
+    eval_stage: dict = None,
+) -> float:
+    """Quick SAC evaluation. Returns success rate."""
+    from drone.drone_controller_vel import DroneControllerVel
+
+    rl_cfg = config["rl_config"]
+    max_steps = rl_cfg["max_steps_per_goal"]
+    sac_max_steps = config.get("sac_training", {}).get(
+        "max_steps_per_episode", 2000,
+    )
+
+    env = PyBulletDroneEnv(
+        render=False,
+        flight_dome_size=config["flight_dome_size"],
+        max_steps=max_steps,
+        goal_reach_distance=rl_cfg["goal_reach_distance"],
+        initial_altitude=config["initial_altitude"],
+        ctrl_freq=config["ctrl_freq"],
+        pyb_freq=config["pyb_freq"],
+    )
+
+    controller = DroneControllerVel(
+        agent_id="sac_eval", config={**rl_cfg, "mode": "eval"},
+    )
+
+    if eval_stage is None:
+        eval_stage = {
+            "name": "sac_eval",
+            "min_dist": 4.0,
+            "max_dist": 8.0,
+            "min_altitude": 0.3,
+            "max_altitude": 4.0,
+            "obstacles": True,
+            "num_obstacles": 3,
+            "trap_ratio": 0.1,
+        }
+
+    np.random.seed(seed)
+    successes = 0
+
+    for ep in range(num_episodes):
+        sensor_data = env.reset()
+        pos = np.array(sensor_data["position"])
+
+        goal_pose = generate_goal(
+            eval_stage, ep, pos, env._dome_size, seed,
+        )
+        obstacles = generate_obstacles(
+            eval_stage, ep, pos, goal_pose[:3], seed,
+        )
+        env.set_goal(goal_pose)
+        env.spawn_obstacles(obstacles)
+
+        sensor_data = env.get_sensor_data()
+        controller.set_new_goal(goal_pose, pos)
+
+        for step in range(sac_max_steps):
+            state = controller._compute_state(sensor_data)
+            action_idx = sac_trainer.get_action(
+                state, eval_mode=True,
+            )
+
+            sensor_data = env.step_discrete(
+                action_idx, controller.action_space,
+            )
+
+            done, termination = controller._check_termination(
+                sensor_data,
+            )
+            controller._steps += 1
+
+            if done:
+                if termination == "goal_reached":
+                    successes += 1
+                break
+
+    env.close()
+    return successes / max(num_episodes, 1)
+
+
+def eval_sac(config: dict):
+    """Standalone SAC evaluation."""
+    from drone.drone_sac_trainer import DroneSACTrainer
+
+    log_cfg = config.get("logging", {})
+    checkpoint_dir = Path(
+        log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
+    )
+    sac_cfg = config.get("sac_training", {})
+
+    # Find SAC model
+    sac_dir = None
+    for subdir in ["best", "final", "latest"]:
+        candidate = checkpoint_dir / "sac_trained" / subdir
+        if (candidate / "drone_sac_actor.pt").exists():
+            sac_dir = str(candidate)
+            break
+
+    if sac_dir is None:
+        logger.error("No SAC model found")
+        return
+
+    trainer = DroneSACTrainer.load(sac_dir)
+    logger.info("Loaded SAC from %s", sac_dir)
+
+    eval_episodes = sac_cfg.get("eval_episodes", 200)
+    sr = _eval_sac_quick(
+        config, trainer, num_episodes=eval_episodes,
+    )
+
+    print(f"\n{'='*50}")
+    print("SAC EVALUATION")
+    print(f"{'='*50}")
+    print(f"  Model: {sac_dir}")
+    print(f"  Episodes: {eval_episodes}")
+    print(f"  Success rate: {sr:.1%}")
+    print(f"  Stats: {trainer.get_stats()}")
+    print(f"{'='*50}")
+
+    log_dir = Path(log_cfg.get("output_dir", "results/drone_vel"))
+    log_dir.mkdir(parents=True, exist_ok=True)
+    with (log_dir / "sac_eval_results.json").open("w") as f:
+        json.dump({
+            "success_rate": round(sr, 4),
+            "episodes": eval_episodes,
+            "model_dir": sac_dir,
+            "stats": trainer.get_stats(),
+        }, f, indent=2, cls=NumpyEncoder)
 
 # ═══════════════════════════════════════════════════════
 # Adaptive for Drones
 # ═══════════════════════════════════════════════════════
 # ── Helpers ──
+def _init_sac_normalization(sac_trainer, controller):
+    """Initialize SAC state normalization from Q-store points."""
+    all_states = []
+    for store in [controller.q_store_go, controller.q_store_avoid]:
+        for point in store.points.values():
+            all_states.append(point.raw_state)
+
+    if len(all_states) < 100:
+        logger.warning(
+            "Not enough Q-store points for SAC normalization "
+            "(%d), using identity",
+            len(all_states),
+        )
+        return
+
+    states = np.array(all_states, dtype=np.float32)
+    sac_trainer.state_mean = states.mean(axis=0)
+    sac_trainer.state_std = np.maximum(
+        states.std(axis=0), 1e-4,
+    )
+    logger.info(
+        "SAC normalization from %d Q-store points",
+        len(all_states),
+    )
 
 def _count_sources(logs: list[dict]) -> dict:
     """Count dominant sources in recent episodes."""
@@ -904,16 +2002,15 @@ def run_adaptive_episode(
     adaptive_level: int = 0,
     max_steps: int = 6000,
 ) -> dict:
-    """Run single adaptive episode for drone.
+    """Run single adaptive episode.
 
-    Arbitrator decides action source (Q-store vs heuristic).
-    Controller learns from every step via update_only().
+    Arbitrator decides action source (Q-store / SAC / heuristic).
     """
 
     sensor_data = env.reset()
     pos = np.array(sensor_data["position"])
 
-    # ── Goal & obstacles ──
+    # Goal & obstacles
     trap = is_trap_episode(stage, episode_idx, base_seed)
     trap_name = ""
 
@@ -943,7 +2040,7 @@ def run_adaptive_episode(
 
     prev_counts = dict(controller._termination_counts)
 
-    # ── Per-step tracking ──
+    # Per-step tracking
     ep_sources: list[str] = []
     ep_q_confidences: list[float] = []
     ep_actions: list[int] = []
@@ -961,44 +2058,40 @@ def run_adaptive_episode(
         "reward": 0.0,
     }
 
-    # ── Step loop ──
+    # Step loop
     for step in range(max_steps):
         state = controller._compute_state(sensor_data)
         pose = np.array(sensor_data["position"])
 
-        # Arbitrator decides
+        # ── Action selection ──
         action_idx, source_reason, q_values, confidence_info = (
             manager.get_action(state, pose, sensor_data)
         )
-
-        # Track source
         reason_name = (
             source_reason.split("(")[0]
             if "(" in source_reason
             else source_reason
         )
         source_key = SOURCE_MAP.get(reason_name, "heuristic")
-        ep_sources.append(source_key)
 
-        # Track Q confidence
+        ep_sources.append(source_key)
+        ep_actions.append(int(action_idx))
+
         if confidence_info is not None:
             ep_q_confidences.append(
                 float(confidence_info.get("overall", 0.0))
             )
 
-        # Track action
-        ep_actions.append(int(action_idx))
-
-        # Execute
+        # ── Execute action ──
         sensor_data = env.step_discrete(
-            action_idx, controller.action_space
+            action_idx, controller.action_space,
         )
 
-        # Q-store learns
+        # ── Q-store learns ──
         reward, done, debug = controller.update_only(
             np.array(sensor_data["position"]),
             sensor_data, action_idx,
-            source_key, reason_name,
+            source_key, source_reason,
         )
 
         episode_log["total_steps"] = step + 1
@@ -1029,7 +2122,6 @@ def run_adaptive_episode(
     episode_log["epsilon"] = round(controller.epsilon, 4)
     episode_log["mode"] = manager.mode
 
-    # Source distribution (per-step)
     from collections import Counter
     source_counter = Counter(ep_sources)
     total_steps_src = max(sum(source_counter.values()), 1)
@@ -1041,8 +2133,6 @@ def run_adaptive_episode(
         k: round(v / total_steps_src, 3)
         for k, v in source_counter.most_common()
     }
-
-    # Q confidence stats
     episode_log["q_confidence_mean"] = round(
         float(np.mean(ep_q_confidences))
         if ep_q_confidences else 0.0, 4,
@@ -1056,7 +2146,6 @@ def run_adaptive_episode(
         if ep_q_confidences else 0.0, 4,
     )
 
-    # Action distribution
     action_counter = Counter(ep_actions)
     total_actions = max(sum(action_counter.values()), 1)
     episode_log["action_distribution"] = {
@@ -1067,7 +2156,7 @@ def run_adaptive_episode(
         for k, v in action_counter.most_common(5)
     }
 
-    # ── Notify manager & arbitrator ──
+    # Notify manager & arbitrator
     transitions = controller._episode_transitions.copy()
     success = episode_log["result"] == "goal_reached"
     manager.on_episode_complete(
@@ -1076,7 +2165,6 @@ def run_adaptive_episode(
     manager.arbitrator.on_episode_end(success)
 
     return episode_log
-
 
 # ── Stage runner ──
 
@@ -1100,7 +2188,7 @@ def run_adaptive_stage(
     stage_name = stage["name"]
     episodes = stage["episodes"]
     max_steps = config["rl_config"]["max_steps_per_goal"]
-    seed = config["seed"] + stage_idx * 10000 + 50000
+    seed = config.get("adapt_seed", config["seed"] + 200) + stage_idx * 10000
 
     logger.info(
         "\n%s\nADAPTIVE STAGE %d: %s (%d episodes)\n%s",
@@ -1191,15 +2279,69 @@ def run_adaptive_stage(
     )
 
     # ══════════════════════════════════════════════════
-    # Adapter → Arbitrator → Manager
+    # SAC (auto-load for arbitrator, no online update)
     # ══════════════════════════════════════════════════
-    adapter = DroneEnvAdapter(controller=controller)
+    sac_trainer = None
 
+    sac_load_from = stage.get("sac_load_from", None)
+    sac_candidates = []
+    if sac_load_from:
+        sac_candidates.append(Path(sac_load_from))
+
+    # Auto-search for SAC model
+    train_ckpt_dir = Path(config.get("logging", {}).get(
+        "checkpoint_dir", "checkpoints/drone_vel",
+    ))
+    sac_candidates.extend([
+        train_ckpt_dir / "sac_trained" / "best",
+        train_ckpt_dir / "sac_trained" / "final",
+        train_ckpt_dir / "sac_trained" / "latest",
+        train_ckpt_dir / "sac_trained_sleep" / "final",
+        train_ckpt_dir / "sac_trained_sleep" / "latest",
+        output_dir / "latest" / "sac",
+    ])
+
+    # Check previous adaptive stage SAC
+    if stage_idx > 0:
+        prev_stages = config.get("adaptive_stages", [])
+        if stage_idx <= len(prev_stages):
+            prev_name = prev_stages[stage_idx - 1]["name"]
+            sac_candidates.append(
+                output_dir / prev_name / "sac",
+            )
+
+    for candidate in sac_candidates:
+        if (candidate / "drone_sac_actor.pt").exists():
+            from drone.drone_sac_trainer import DroneSACTrainer
+            sac_trainer = DroneSACTrainer.load(str(candidate))
+            logger.info("Loaded DroneSAC from %s", candidate)
+            break
+
+    if sac_trainer is not None:
+        logger.info(
+            "SAC available for arbitrator: "
+            "updates=%d, alpha=%.3f",
+            sac_trainer.total_updates,
+            sac_trainer.alpha,
+        )
+    else:
+        logger.info(
+            "No SAC model found — "
+            "arbitrator uses Q-store + heuristic only",
+        )
+
+    # Adapter with SAC (if loaded)
+    adapter = DroneEnvAdapter(
+        controller=controller,
+        sac_trainer=sac_trainer,
+    )
+
+    # Recreate arbitrator and manager with updated adapter
     arbitrator = BaseArbitrator(
         adapter=adapter,
         force_heuristic=False,
         temperature_override=config["rl_config"].get(
-            "temperature_override", None
+            "temperature_override", None,
         ),
     )
     arbitrator._warmup_running_stats()
@@ -1249,6 +2391,15 @@ def run_adaptive_stage(
     stage_log_dir = log_dir / stage_name
     stage_log_dir.mkdir(parents=True, exist_ok=True)
 
+    # ══════════════════════════════════════════════════
+    # Sleep trails collection
+    # ══════════════════════════════════════════════════
+    collect_sleep = stage.get("collect_sleep_trails", True)
+    sleep_success_trails: list[list[dict]] = []
+    sleep_failure_trails: list[list[dict]] = []
+    sleep_max_trail_len = max_steps // 2  # skip very long episodes
+    sleep_failure_sample_rate = 0.1       # keep 10% of failures
+
     logger.info(
         "Adaptive stage '%s': %d episodes, %d curriculum levels, "
         "Q-store GO=%d AVOID=%d points, "
@@ -1262,13 +2413,11 @@ def run_adaptive_stage(
     # Main loop
     # ══════════════════════════════════════════════════
     for ep in range(1, episodes + 1):
-        # Select curriculum level config
         current_level_cfg = curriculum_levels[
             min(adaptive_level, len(curriculum_levels) - 1)
         ]
         merged_stage = {**stage, **current_level_cfg}
 
-        # ── Run episode ──
         episode_log = run_adaptive_episode(
             env=env,
             controller=controller,
@@ -1280,6 +2429,19 @@ def run_adaptive_stage(
             adaptive_level=adaptive_level,
             max_steps=max_steps,
         )
+
+        # ── Collect sleep trails ──
+        if collect_sleep:
+            transitions = controller._episode_transitions
+            if transitions and len(transitions) < sleep_max_trail_len:
+                if is_success:
+                    sleep_success_trails.append(
+                        [dict(t) for t in transitions]
+                    )
+                elif np.random.random() < sleep_failure_sample_rate:
+                    sleep_failure_trails.append(
+                        [dict(t) for t in transitions]
+                    )
 
         result = episode_log["result"]
         is_success = result == "goal_reached"
@@ -1451,6 +2613,10 @@ def run_adaptive_stage(
                 },
             }
 
+            # SAC stats in snapshot
+            if sac_trainer is not None:
+                snapshot["sac"] = sac_trainer.get_stats()
+
             snapshot_log.append(snapshot)
 
             # Save to file
@@ -1458,13 +2624,14 @@ def run_adaptive_stage(
                 stage_log_dir
                 / f"snapshot_ep_{ep:05d}.json"
             )
+            snap_path.parent.mkdir(parents=True, exist_ok=True)
             with snap_path.open("w") as f:
                 json.dump(snapshot, f, indent=2, cls=NumpyEncoder)
 
             logger.info(
-                "Snapshot ep %d: SR=%.0%% mode=%s "
-                "q_rate=%.0%% h_rate=%.0%% "
-                "q_sr=%.0%% h_sr=%.0%% "
+                "Snapshot ep %d: SR=%.1f%% mode=%s "
+                "q_rate=%.1f%% h_rate=%.1f%% "
+                "q_sr=%.1f%% h_sr=%.1f%% "
                 "Q=+%d+%d qconf=%.2f",
                 ep,
                 success_rate * 100,
@@ -1618,7 +2785,34 @@ def run_adaptive_stage(
     with (stage_dir / "snapshots.json").open("w") as f:
         json.dump(snapshot_log, f, indent=2, cls=NumpyEncoder)
 
+    # ── SAC save ──
+    if sac_trainer is not None:
+        Path(sac_save_dir).mkdir(parents=True, exist_ok=True)
+        sac_trainer.save(sac_save_dir)
+        logger.info(
+            "DroneSAC saved: updates=%d alpha=%.3f buf=%d",
+            sac_trainer.total_updates,
+            sac_trainer.alpha,
+            len(sac_trainer.buffer),
+        )
+
+    # В stage_summary добавить:
+    if sac_trainer is not None:
+        stage_summary["sac_stats"] = sac_trainer.get_stats()
+
     env.close()
+
+    # ── Save sleep trails ──
+    if collect_sleep and (sleep_success_trails or sleep_failure_trails):
+        arb_stats = manager.arbitrator.get_stats()
+        _save_sleep_trails(
+            output_dir=output_dir,
+            stage_name=stage_name,
+            success_trails=sleep_success_trails,
+            failure_trails=sleep_failure_trails,
+            stage_logs=stage_logs,
+            arbitrator_stats=arb_stats,
+        )
 
     # ── Final print ──
     print(
@@ -1743,12 +2937,730 @@ def adaptive(config: dict):
     return controller
 
 # ═══════════════════════════════════════════════════════
+# Sleep SAC consolidation
+# ═══════════════════════════════════════════════════════
+
+def sleep_sac(config: dict):
+    """Sleep consolidation: offline SAC fine-tune or retrain
+    from adaptive trails.
+
+    Pipeline:
+    1. Load sleep trails from adaptive stages
+    2. Check conditions (SR, min trails)
+    3. Decide mode: full_retrain or fine_tune
+    4. Execute offline training
+    5. Save updated SAC
+
+    Modes:
+    - full_retrain: export trails → BC train → SAC train
+    - fine_tune: load existing SAC → offline SGD from trails
+    """
+    log_cfg = config.get("logging", {})
+    checkpoint_dir = Path(
+        log_cfg.get("checkpoint_dir", "checkpoints/drone_vel")
+    )
+    adaptive_ckpt_dir = Path(
+        log_cfg.get(
+            "adaptive_checkpoint_dir",
+            str(checkpoint_dir) + "_adaptive",
+        )
+    )
+    log_dir = Path(
+        log_cfg.get(
+            "adaptive_output_dir",
+            log_cfg.get("output_dir", "results/drone_vel")
+            + "_adaptive",
+        )
+    )
+
+    sleep_cfg = config.get("sleep_config", {})
+    success_threshold = sleep_cfg.get("success_threshold", 0.7)
+    min_success_trails = sleep_cfg.get("min_success_trails", 50)
+    mode = sleep_cfg.get("mode", "auto")
+
+    logger.info("=" * 60)
+    logger.info("Sleep SAC Consolidation")
+    logger.info("=" * 60)
+
+    # ══════════════════════════════════════════════════
+    # 1. Load sleep trails
+    # ══════════════════════════════════════════════════
+    trails_data = _load_sleep_trails(adaptive_ckpt_dir, log_dir)
+
+    if trails_data is None:
+        logger.warning("Sleep skipped: no trails found")
+        return None
+
+    success_trails = trails_data["success_trails"]
+    failure_trails = trails_data["failure_trails"]
+    stats = trails_data["stats"]
+
+    total_success = len(success_trails)
+    total_failure = len(failure_trails)
+
+    logger.info(
+        "Sleep trails loaded: %d success, %d failure",
+        total_success, total_failure,
+    )
+
+    # ══════════════════════════════════════════════════
+    # 2. Check conditions
+    # ══════════════════════════════════════════════════
+    if total_success < min_success_trails:
+        logger.info(
+            "Sleep skipped: not enough success trails "
+            "(%d < %d)",
+            total_success, min_success_trails,
+        )
+        return None
+
+    current_sr = stats.get("overall_success_rate", 0.0)
+    sac_sr = stats.get("sac_success_rate", 0.0)
+
+    logger.info(
+        "Sleep conditions: overall_sr=%.3f, sac_sr=%.3f, "
+        "threshold=%.3f, success_trails=%d",
+        current_sr, sac_sr, success_threshold, total_success,
+    )
+
+    # ══════════════════════════════════════════════════
+    # 3. Decide mode
+    # ══════════════════════════════════════════════════
+    sac_exists = _find_sac_model(
+        checkpoint_dir, adaptive_ckpt_dir,
+    ) is not None
+
+    if mode == "auto":
+        if not sac_exists:
+            mode = "full_retrain"
+            logger.info("Sleep mode=auto → full_retrain (no SAC found)")
+        elif sac_sr < success_threshold:
+            mode = "fine_tune"
+            logger.info(
+                "Sleep mode=auto → fine_tune "
+                "(SAC SR=%.3f < %.3f)",
+                sac_sr, success_threshold,
+            )
+        else:
+            logger.info(
+                "Sleep skipped: SAC SR=%.3f >= %.3f (good enough)",
+                sac_sr, success_threshold,
+            )
+            return None
+
+    logger.info("Sleep mode: %s", mode)
+
+    # ══════════════════════════════════════════════════
+    # 4. Execute
+    # ══════════════════════════════════════════════════
+    if mode == "full_retrain":
+        result = _sleep_full_retrain(
+            config, success_trails, failure_trails,
+            checkpoint_dir, log_dir, sleep_cfg,
+        )
+    elif mode == "fine_tune":
+        result = _sleep_fine_tune(
+            config, success_trails, failure_trails,
+            checkpoint_dir, adaptive_ckpt_dir,
+            log_dir, sleep_cfg,
+        )
+    else:
+        logger.error("Unknown sleep mode: %s", mode)
+        return None
+
+    # ══════════════════════════════════════════════════
+    # 5. Save report
+    # ══════════════════════════════════════════════════
+    report = {
+        "mode": mode,
+        "success_trails": total_success,
+        "failure_trails": total_failure,
+        "current_sr": round(current_sr, 4),
+        "sac_sr": round(sac_sr, 4),
+        "threshold": success_threshold,
+        "result": result,
+    }
+    report_path = log_dir / "sleep_report.json"
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    with report_path.open("w") as f:
+        json.dump(report, f, indent=2, cls=NumpyEncoder)
+
+    logger.info("Sleep complete. Report: %s", report_path)
+    return result
+
+
+# ── Sleep helpers ──
+
+def _load_sleep_trails(
+    adaptive_ckpt_dir: Path,
+    log_dir: Path,
+) -> dict | None:
+    """Load sleep trails from adaptive stages.
+
+    Searches for sleep_trails.pkl in stage directories,
+    or falls back to collected transitions.
+    """
+    # Try sleep_trails.pkl first
+    for trails_path in sorted(
+        adaptive_ckpt_dir.rglob("sleep_trails.pkl"),
+        reverse=True,
+    ):
+        try:
+            with trails_path.open("rb") as f:
+                data = pickle.load(f)
+            logger.info("Loaded sleep trails from %s", trails_path)
+            return data
+        except Exception as exc:
+            logger.warning(
+                "Failed to load %s: %s", trails_path, exc,
+            )
+
+    # Try log_dir
+    for trails_path in sorted(
+        log_dir.rglob("sleep_trails.pkl"),
+        reverse=True,
+    ):
+        try:
+            with trails_path.open("rb") as f:
+                data = pickle.load(f)
+            logger.info("Loaded sleep trails from %s", trails_path)
+            return data
+        except Exception as exc:
+            logger.warning(
+                "Failed to load %s: %s", trails_path, exc,
+            )
+
+    return None
+
+
+def _find_sac_model(
+    checkpoint_dir: Path,
+    adaptive_ckpt_dir: Path,
+) -> str | None:
+    """Find best available SAC model."""
+    candidates = [
+        adaptive_ckpt_dir / "sac_trained" / "best",
+        adaptive_ckpt_dir / "sac_trained" / "final",
+        adaptive_ckpt_dir / "sac_trained" / "latest",
+        checkpoint_dir / "sac_trained" / "best",
+        checkpoint_dir / "sac_trained" / "final",
+        checkpoint_dir / "sac_trained" / "latest",
+    ]
+
+    # Also check inside adaptive stage dirs
+    for stage_dir in sorted(adaptive_ckpt_dir.iterdir()):
+        if stage_dir.is_dir():
+            candidates.append(stage_dir / "sac")
+
+    for candidate in candidates:
+        if (candidate / "drone_sac_actor.pt").exists():
+            return str(candidate)
+
+    return None
+
+
+def _trails_to_bc_transitions(
+    trails: list[list[dict]],
+    stage_name: str = "sleep",
+    min_steps: int = 5,
+    max_steps: int = 3000,
+) -> list:
+    """Convert trail dicts to DroneBCTransition list."""
+    bc_transitions = []
+
+    for trail in trails:
+        if not trail:
+            continue
+        n = len(trail)
+        if n < min_steps or n > max_steps:
+            continue
+
+        for i, tr in enumerate(trail):
+            state = tr.get("state")
+            action = tr.get("action")
+            if state is None or action is None:
+                continue
+
+            next_state = (
+                trail[i + 1]["state"]
+                if i + 1 < n and "state" in trail[i + 1]
+                else None
+            )
+
+            bc_transitions.append(DroneBCTransition(
+                state=np.array(state, dtype=np.float32),
+                action=int(action),
+                reward=float(tr.get("reward", 0.0)),
+                next_state=(
+                    np.array(next_state, dtype=np.float32)
+                    if next_state is not None else None
+                ),
+                done=(i == n - 1),
+                level=0,
+                stage_name=stage_name,
+            ))
+
+    return bc_transitions
+
+
+def _sleep_full_retrain(
+    config: dict,
+    success_trails: list,
+    failure_trails: list,
+    checkpoint_dir: Path,
+    log_dir: Path,
+    sleep_cfg: dict,
+) -> dict:
+    """Full retrain: export trails → BC → SAC.
+
+    Uses existing train_bc() and train_sac() pipeline
+    with trails as BC data source.
+    """
+    logger.info("Sleep FULL RETRAIN: %d success trails", len(success_trails))
+
+    # ── Convert trails to BC transitions ──
+    bc_transitions = _trails_to_bc_transitions(
+        success_trails, stage_name="sleep_success",
+    )
+
+    if not bc_transitions:
+        logger.error("Sleep full retrain: no BC transitions from trails")
+        return {"status": "failed", "reason": "no_transitions"}
+
+    logger.info(
+        "Sleep: converted %d trails → %d BC transitions",
+        len(success_trails), len(bc_transitions),
+    )
+
+    # ── Save as BC data ──
+    bc_dir = checkpoint_dir / "bc_model_sleep"
+    bc_dir.mkdir(parents=True, exist_ok=True)
+
+    bc_data_path = bc_dir / "bc_data.pkl"
+    with bc_data_path.open("wb") as f:
+        pickle.dump(bc_transitions, f)
+
+    # ── Train BC ──
+    bc_cfg = config.get("bc_training", {})
+    trainer = DroneBCTrainer(
+        state_dim=28,
+        num_actions=config["rl_config"].get("num_actions", 13),
+        hidden_dim=bc_cfg.get("hidden_dim", 256),
+        lr=bc_cfg.get("lr", 1e-3),
+        batch_size=bc_cfg.get("batch_size", 256),
+        patience=bc_cfg.get("patience", 20),
+    )
+
+    trainer.train(
+        bc_transitions,
+        num_epochs=bc_cfg.get("num_epochs", 200),
+    )
+    trainer.save(str(bc_dir))
+
+    bc_stats = trainer.get_training_stats(bc_transitions)
+    logger.info(
+        "Sleep BC: val_acc=%.3f, %d transitions",
+        bc_stats["val_accuracy"], bc_stats["total_transitions"],
+    )
+
+    # ── Train SAC with BC warm-start ──
+    # Temporarily override config to use sleep BC
+    original_bc_dir = config.get("_original_bc_dir")
+    config["_sleep_bc_dir"] = str(bc_dir)
+    config["_sleep_bc_data"] = str(bc_data_path)
+
+    # Use existing train_sac with sleep BC
+    from drone.drone_sac_trainer import DroneSACTrainer
+
+    sac_cfg = config.get("sac_training", {})
+    sac_save_dir = checkpoint_dir / "sac_trained_sleep"
+
+    sac_trainer = DroneSACTrainer(
+        state_dim=28,
+        num_actions=config["rl_config"].get("num_actions", 13),
+        hidden_dim=sac_cfg.get("hidden_dim", 256),
+        gamma=config["rl_config"]["gamma"],
+        batch_size=sac_cfg.get("batch_size", 256),
+        buffer_capacity=sac_cfg.get("buffer_capacity", 200_000),
+        lr_actor=sac_cfg.get("lr_actor", 3e-4),
+        lr_critic=sac_cfg.get("lr_critic", 3e-4),
+    )
+
+    sac_trainer.load_bc(
+        bc_model_dir=str(bc_dir),
+        bc_data_path=str(bc_data_path),
+        bc_lambda_init=sleep_cfg.get("retrain_bc_lambda_init", 5.0),
+        bc_lambda_min=sleep_cfg.get("retrain_bc_lambda_min", 0.5),
+    )
+
+    # ── Offline SGD from buffer (no env interaction) ──
+    # Fill buffer from trails (success + failure)
+    all_bc = _trails_to_bc_transitions(
+        success_trails + failure_trails,
+        stage_name="sleep_all",
+    )
+
+    for tr in all_bc:
+        if tr.next_state is None:
+            continue
+        state_norm = sac_trainer.normalize_state(tr.state)
+        next_norm = sac_trainer.normalize_state(tr.next_state)
+        sac_trainer.buffer.add(
+            state=state_norm,
+            action=tr.action,
+            reward=tr.reward,
+            next_state=next_norm,
+            done=tr.done,
+        )
+
+    logger.info(
+        "Sleep buffer filled: %d transitions",
+        len(sac_trainer.buffer),
+    )
+
+    # ── SGD training ──
+    retrain_steps = sleep_cfg.get("retrain_steps", 30_000)
+    actor_warmup = sleep_cfg.get("retrain_actor_warmup", 2000)
+    use_cql = sleep_cfg.get("retrain_use_cql", True)
+    cql_alpha = sleep_cfg.get("retrain_cql_alpha", 1.0)
+    log_every = sleep_cfg.get("retrain_log_every", 1000)
+
+    # BC decay
+    est_actor_updates = max(retrain_steps - actor_warmup, 1) // 10
+    sac_trainer.setup_bc_decay(max(est_actor_updates, 1))
+
+    logger.info(
+        "Sleep SGD: %d steps, actor_warmup=%d, "
+        "CQL=%s (alpha=%.1f), bc=%.1f→%.1f",
+        retrain_steps, actor_warmup,
+        use_cql, cql_alpha,
+        sac_trainer.bc_lambda_init,
+        sac_trainer.bc_lambda_min,
+    )
+
+    t_start = time.time()
+
+    for step in range(1, retrain_steps + 1):
+        stats = sac_trainer.update_step(
+            use_cql=use_cql,
+            cql_alpha=cql_alpha,
+            actor_warmup=actor_warmup,
+        )
+
+        if step % log_every == 0:
+            logger.info(
+                "Sleep SGD %d/%d: critic=%.4f actor=%.4f "
+                "alpha=%.3f bc_lam=%.3f [%.0fs]",
+                step, retrain_steps,
+                stats.get("critic_loss", 0),
+                stats.get("actor_loss", 0),
+                stats.get("alpha", 0),
+                sac_trainer.bc_lambda,
+                time.time() - t_start,
+            )
+
+    # ── Save ──
+    sac_save_dir.mkdir(parents=True, exist_ok=True)
+    sac_trainer.save(str(sac_save_dir / "final"))
+    sac_trainer.save(str(sac_save_dir / "latest"))
+
+    # Also copy to main sac_trained for adaptive to find
+    main_sac_dir = checkpoint_dir / "sac_trained"
+    main_sac_dir.mkdir(parents=True, exist_ok=True)
+    sac_trainer.save(str(main_sac_dir / "final"))
+    sac_trainer.save(str(main_sac_dir / "latest"))
+
+    elapsed = time.time() - t_start
+    logger.info(
+        "Sleep full retrain complete: %d steps in %.0fs",
+        retrain_steps, elapsed,
+    )
+
+    return {
+        "status": "completed",
+        "mode": "full_retrain",
+        "bc_transitions": len(bc_transitions),
+        "buffer_size": len(sac_trainer.buffer),
+        "sgd_steps": retrain_steps,
+        "bc_val_accuracy": bc_stats["val_accuracy"],
+        "final_stats": sac_trainer.get_stats(),
+        "time_seconds": round(elapsed, 1),
+    }
+
+
+def _sleep_fine_tune(
+    config: dict,
+    success_trails: list,
+    failure_trails: list,
+    checkpoint_dir: Path,
+    adaptive_ckpt_dir: Path,
+    log_dir: Path,
+    sleep_cfg: dict,
+) -> dict:
+    """Fine-tune existing SAC from collected trails.
+
+    Lighter than full retrain:
+    - Load existing SAC
+    - Fill buffer from trails
+    - Run SGD with conservative settings
+    - Save updated SAC
+    """
+    from drone.drone_sac_trainer import DroneSACTrainer
+
+    logger.info(
+        "Sleep FINE-TUNE: %d success + %d failure trails",
+        len(success_trails), len(failure_trails),
+    )
+
+    # ── Find and load SAC ──
+    sac_dir = _find_sac_model(checkpoint_dir, adaptive_ckpt_dir)
+    if sac_dir is None:
+        logger.error("Sleep fine-tune: no SAC model found")
+        return {"status": "failed", "reason": "no_sac_model"}
+
+    sac_trainer = DroneSACTrainer.load(sac_dir)
+    logger.info("Sleep: loaded SAC from %s", sac_dir)
+
+    # ── Convert trails to transitions ──
+    success_bc = _trails_to_bc_transitions(
+        success_trails, stage_name="sleep_success",
+    )
+    failure_bc = _trails_to_bc_transitions(
+        failure_trails, stage_name="sleep_failure",
+    )
+
+    logger.info(
+        "Sleep transitions: %d success, %d failure",
+        len(success_bc), len(failure_bc),
+    )
+
+    # ── Update normalization from new data ──
+    all_states = [tr.state for tr in success_bc]
+    if all_states:
+        new_states = np.array(all_states, dtype=np.float32)
+
+        if sac_trainer.state_mean is not None:
+            # Blend old and new normalization
+            old_weight = 0.7
+            new_mean = new_states.mean(axis=0)
+            new_std = np.maximum(new_states.std(axis=0), 1e-4)
+
+            sac_trainer.state_mean = (
+                old_weight * sac_trainer.state_mean
+                + (1 - old_weight) * new_mean
+            )
+            sac_trainer.state_std = (
+                old_weight * sac_trainer.state_std
+                + (1 - old_weight) * new_std
+            )
+            logger.info(
+                "Sleep: blended normalization (old=%.1f, new=%.1f)",
+                old_weight, 1 - old_weight,
+            )
+        else:
+            sac_trainer.state_mean = new_states.mean(axis=0)
+            sac_trainer.state_std = np.maximum(
+                new_states.std(axis=0), 1e-4,
+            )
+
+    # ── Fill buffer ──
+    added = 0
+    for tr in success_bc + failure_bc:
+        if tr.next_state is None:
+            continue
+        state_norm = sac_trainer.normalize_state(tr.state)
+        next_norm = sac_trainer.normalize_state(tr.next_state)
+        sac_trainer.buffer.add(
+            state=state_norm,
+            action=tr.action,
+            reward=tr.reward,
+            next_state=next_norm,
+            done=tr.done,
+        )
+        added += 1
+
+    logger.info(
+        "Sleep buffer: added %d, total %d",
+        added, len(sac_trainer.buffer),
+    )
+
+    if len(sac_trainer.buffer) < sac_trainer.batch_size:
+        logger.warning(
+            "Sleep fine-tune: buffer too small (%d < %d)",
+            len(sac_trainer.buffer), sac_trainer.batch_size,
+        )
+        return {"status": "skipped", "reason": "buffer_too_small"}
+
+    # ── Update BC data from success trails ──
+    if success_bc:
+        sac_trainer.bc_data = success_bc  # type: ignore
+        sac_trainer._bc_states_norm = np.array([
+            sac_trainer.normalize_state(tr.state)
+            for tr in success_bc
+        ], dtype=np.float32)
+        sac_trainer._bc_actions = np.array([
+            tr.action for tr in success_bc
+        ], dtype=np.int64)
+
+        sac_trainer.bc_lambda = sleep_cfg.get(
+            "fine_tune_bc_lambda", 1.0,
+        )
+        sac_trainer.bc_lambda_init = sac_trainer.bc_lambda
+        sac_trainer.bc_lambda_min = sleep_cfg.get(
+            "fine_tune_bc_lambda_min", 0.3,
+        )
+
+    # ── SGD ──
+    fine_tune_steps = sleep_cfg.get("fine_tune_steps", 10_000)
+    actor_warmup = sleep_cfg.get("fine_tune_actor_warmup", 500)
+    use_cql = sleep_cfg.get("fine_tune_use_cql", True)
+    cql_alpha = sleep_cfg.get("fine_tune_cql_alpha", 0.5)
+    log_every = sleep_cfg.get("fine_tune_log_every", 500)
+
+    # BC decay
+    est_actor_updates = max(fine_tune_steps - actor_warmup, 1) // 10
+    sac_trainer.setup_bc_decay(max(est_actor_updates, 1))
+
+    logger.info(
+        "Sleep fine-tune SGD: %d steps, actor_warmup=%d, "
+        "CQL=%s (alpha=%.1f), bc=%.3f→%.3f",
+        fine_tune_steps, actor_warmup,
+        use_cql, cql_alpha,
+        sac_trainer.bc_lambda_init,
+        sac_trainer.bc_lambda_min,
+    )
+
+    t_start = time.time()
+
+    for step in range(1, fine_tune_steps + 1):
+        stats = sac_trainer.update_step(
+            use_cql=use_cql,
+            cql_alpha=cql_alpha,
+            actor_warmup=actor_warmup,
+        )
+
+        if step % log_every == 0:
+            logger.info(
+                "Sleep FT %d/%d: critic=%.4f actor=%.4f "
+                "alpha=%.3f bc_lam=%.3f [%.0fs]",
+                step, fine_tune_steps,
+                stats.get("critic_loss", 0),
+                stats.get("actor_loss", 0),
+                stats.get("alpha", 0),
+                sac_trainer.bc_lambda,
+                time.time() - t_start,
+            )
+
+    # ── Save ──
+    sac_save_dir = checkpoint_dir / "sac_trained_sleep"
+    sac_save_dir.mkdir(parents=True, exist_ok=True)
+    sac_trainer.save(str(sac_save_dir / "final"))
+    sac_trainer.save(str(sac_save_dir / "latest"))
+
+    # Copy to main sac_trained
+    main_sac_dir = checkpoint_dir / "sac_trained"
+    main_sac_dir.mkdir(parents=True, exist_ok=True)
+    sac_trainer.save(str(main_sac_dir / "final"))
+    sac_trainer.save(str(main_sac_dir / "latest"))
+
+    elapsed = time.time() - t_start
+    logger.info(
+        "Sleep fine-tune complete: %d steps in %.0fs",
+        fine_tune_steps, elapsed,
+    )
+
+    return {
+        "status": "completed",
+        "mode": "fine_tune",
+        "success_transitions": len(success_bc),
+        "failure_transitions": len(failure_bc),
+        "buffer_size": len(sac_trainer.buffer),
+        "sgd_steps": fine_tune_steps,
+        "final_stats": sac_trainer.get_stats(),
+        "time_seconds": round(elapsed, 1),
+    }
+
+
+# ═══════════════════════════════════════════════════════
+# Sleep trails collection in adaptive
+# ═══════════════════════════════════════════════════════
+
+def _save_sleep_trails(
+    output_dir: Path,
+    stage_name: str,
+    success_trails: list,
+    failure_trails: list,
+    stage_logs: list,
+    arbitrator_stats: dict | None = None,
+):
+    """Save sleep trails to disk for offline consolidation."""
+    total_ep = len(stage_logs)
+    total_success = sum(
+        1 for l in stage_logs if l["result"] == "goal_reached"
+    )
+
+    # Compute per-source success rates
+    from collections import Counter
+    source_results: dict[str, list[bool]] = {}
+    for log in stage_logs:
+        src = log.get("dominant_source", "unknown")
+        success = log["result"] == "goal_reached"
+        source_results.setdefault(src, []).append(success)
+
+    source_sr = {
+        src: round(sum(results) / max(len(results), 1), 3)
+        for src, results in source_results.items()
+    }
+
+    sleep_data = {
+        "stage_name": stage_name,
+        "success_trails": success_trails,
+        "failure_trails": failure_trails,
+        "stats": {
+            "total_episodes": total_ep,
+            "overall_success_rate": round(
+                total_success / max(total_ep, 1), 3,
+            ),
+            "sac_success_rate": source_sr.get("sac", 0.0),
+            "q_store_success_rate": source_sr.get("q_store", 0.0),
+            "heuristic_success_rate": source_sr.get("heuristic", 0.0),
+            "blend_success_rate": source_sr.get("blend", 0.0),
+            "source_sr": source_sr,
+            "success_trails_count": len(success_trails),
+            "failure_trails_count": len(failure_trails),
+        },
+    }
+
+    if arbitrator_stats:
+        sleep_data["stats"]["arbitrator"] = {
+            "q_success_rate": arbitrator_stats.get(
+                "q_success_rate", 0,
+            ),
+            "sac_success_rate": arbitrator_stats.get(
+                "sac_success_rate", 0,
+            ),
+            "heuristic_success_rate": arbitrator_stats.get(
+                "heuristic_success_rate", 0,
+            ),
+        }
+
+    trails_path = output_dir / stage_name / "sleep_trails.pkl"
+    trails_path.parent.mkdir(parents=True, exist_ok=True)
+    with trails_path.open("wb") as f:
+        pickle.dump(sleep_data, f)
+
+    logger.info(
+        "Sleep trails saved: %d success, %d failure → %s",
+        len(success_trails), len(failure_trails), trails_path,
+    )
+
+# ═══════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Run drone RL experiment from YAML config"
+        description="Run drone RL experiment from YAML config",
     )
     parser.add_argument(
         "config", type=str,
@@ -1766,7 +3678,7 @@ def main():
     config = apply_overrides(config, args.override)
 
     run_name = config.get("logging", {}).get(
-        "run_name", "experiment"
+        "run_name", "experiment",
     )
     logger.info("Experiment: %s", run_name)
     logger.info("Config: %s", args.config)
@@ -1778,10 +3690,28 @@ def main():
         train(config)
 
     if config.get("do_eval", False):
-        evaluate(config)
+        collect_bc = config.get("bc_collection", {}).get(
+            "collect_bc", False,
+        )
+        evaluate(config, collect_bc=collect_bc)
+
+    if config.get("do_heur_eval", False):
+        heur_evaluate(config)
+
+    if config.get("do_train_bc", False):
+        train_bc(config)
+
+    if config.get("do_train_sac", False):
+        train_sac(config)
+
+    if config.get("do_eval_sac", False):
+        eval_sac(config)
 
     if config.get("do_adaptive", False):
         adaptive(config)
+
+    if config.get("do_sleep", False):
+        sleep_sac(config)
 
     logger.info("Experiment complete: %s", run_name)
 
