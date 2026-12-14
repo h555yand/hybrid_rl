@@ -84,28 +84,39 @@ class StepLogger:
             "reason",
         ])
 
-        print(f"\n{'='*80}")
-        print(f"DEBUG Episode {episode_idx}")
-        print(
-            f"  Start: [{start_pos[0]:.2f}, "
-            f"{start_pos[1]:.2f}, {start_pos[2]:.2f}]"
+        dist = np.linalg.norm(
+            np.array(goal_pos[:3]) - np.array(start_pos[:3])
         )
-        print(
-            f"  Goal:  [{goal_pos[0]:.2f}, "
-            f"{goal_pos[1]:.2f}, {goal_pos[2]:.2f}]"
+        logger.debug(
+            "Episode %d: start=[%.2f,%.2f,%.2f] "
+            "goal=[%.2f,%.2f,%.2f] dist=%.2f",
+            episode_idx,
+            start_pos[0], start_pos[1], start_pos[2],
+            goal_pos[0], goal_pos[1], goal_pos[2],
+            dist,
         )
-        print(f"{'='*80}")
-        print(
-            f"{'step':>5} {'phase':>6} "
-            f"{'dist':>5} {'spd':>5} {'valign':>6} "
-            f"{'blk':>4} {'obs_d':>5} {'rmin':>5} "
-            f"{'action':>15} {'h_best':>15} {'q_best':>15} "
-            f"{'ag':>2} {'nn_d':>5} {'qspr':>5} "
-            f"{'conf':>5} {'prox':>5} {'exp':>5} {'cons':>5} "
-            f"{'reward':>7} {'cum_r':>7} "
-            f"{'reason'}"
-        )
-        print("-" * 170)
+        #print(f"\n{'='*80}")
+        #print(f"DEBUG Episode {episode_idx}")
+        #print(
+        #    f"  Start: [{start_pos[0]:.2f}, "
+        #    f"{start_pos[1]:.2f}, {start_pos[2]:.2f}]"
+        #)
+        #print(
+        #    f"  Goal:  [{goal_pos[0]:.2f}, "
+        #    f"{goal_pos[1]:.2f}, {goal_pos[2]:.2f}]"
+        #)
+        #print(f"{'='*80}")
+        #print(
+        #    f"{'step':>5} {'phase':>6} "
+        #    f"{'dist':>5} {'spd':>5} {'valign':>6} "
+        #    f"{'blk':>4} {'obs_d':>5} {'rmin':>5} "
+        #    f"{'action':>15} {'h_best':>15} {'q_best':>15} "
+        #    f"{'ag':>2} {'nn_d':>5} {'qspr':>5} "
+        #    f"{'conf':>5} {'prox':>5} {'exp':>5} {'cons':>5} "
+        #    f"{'reward':>7} {'cum_r':>7} "
+        #    f"{'reason'}"
+        #)
+        #print("-" * 170)
 
     def log_step(
         self,
@@ -192,15 +203,17 @@ class StepLogger:
 
         # Console
         if show:
-            self._print_step_line(
-                self._step, phase_name, flight_phase,
-                distance, speed, vel_alignment,
-                path_blocked, nearest_dist, rays,
-                action_name, h_best, q_best,
-                q_agree_h, nn_dist, q_spread,
-                q_conf, q_prox, q_exp, q_cons,
-                reward, cum_reward, reason,
-            )
+            # Console — disabled, use CSV for analysis
+            pass
+            #self._print_step_line(
+            #    self._step, phase_name, flight_phase,
+            #    distance, speed, vel_alignment,
+            #    path_blocked, nearest_dist, rays,
+            #    action_name, h_best, q_best,
+            #    q_agree_h, nn_dist, q_spread,
+            #    q_conf, q_prox, q_exp, q_cons,
+            #    reward, cum_reward, reason,
+            #)
 
     def log_terminal(
         self,
@@ -272,7 +285,7 @@ class StepLogger:
             return
         old_name = "AVOID" if old_phase == 1 else "GO"
         new_name = "AVOID" if new_phase == 1 else "GO"
-        print(
+        logger.debug(
             f"  >>> PHASE CHANGE: {old_name} → {new_name} "
             f"(nearest_obs={nearest_dist:.2f}m)"
         )
@@ -280,7 +293,7 @@ class StepLogger:
     def log_stuck(self, steps_stuck: int, distance: float):
         if not self.enabled:
             return
-        print(
+        logger.debug(
             f"  >>> STUCK DETECTED: {steps_stuck} steps "
             f"at dist={distance:.2f}m"
         )
@@ -295,18 +308,30 @@ class StepLogger:
         if not self.enabled:
             return
         status = "✅" if result == "goal_reached" else "❌"
-        print(f"\n{status} Episode {self._episode} ended: {result}")
-        print(
+        logger.debug(f"\n{status} Episode {self._episode} ended: {result}")
+        logger.debug(
             f"  Steps: {total_steps}, "
             f"Final dist: {final_dist:.3f}m, "
             f"Reward: {cum_reward:.1f}"
         )
-        print(f"{'='*80}\n")
+        logger.debug(f"{'='*80}\n")
 
         if self._csv_file:
             self._csv_file.close()
             self._csv_file = None
             self._csv_writer = None
+
+            # Rename file with termination status
+            old_path = (
+                self._output_dir
+                / f"episode_{self._episode:04d}.csv"
+            )
+            new_path = (
+                self._output_dir
+                / f"episode_{self._episode:04d}_{result}.csv"
+            )
+            if old_path.exists():
+                old_path.rename(new_path)
 
     def close(self):
         if self._csv_file:

@@ -399,6 +399,17 @@ def run_training_stage(
 ) -> DroneControllerVel:
     """Run one training stage."""
     stage_name = stage["name"]
+    # Resolve level reference
+    level_ref = stage.get("level")
+    if level_ref:
+        level_cfg = resolve_level(config, level_ref)
+        for key in (
+            "min_dist", "max_dist", "min_altitude",
+            "max_altitude", "obstacles", "num_obstacles",
+            "trap_ratio",
+        ):
+            if key not in stage and key in level_cfg:
+                stage[key] = level_cfg[key]
     episodes = stage["episodes"]
     max_steps = config["rl_config"]["max_steps_per_goal"]
     seed = config.get("train_seed", config["seed"]) + stage_idx * 10000
@@ -717,9 +728,10 @@ def _collect_bc_from_episode(
     episode_log: dict,
     stage_name: str,
     level: int = 0,
+    level_name: str = "",
     min_steps: int = 10,
     max_steps: int = 3000,
-) -> list[DroneBCTransition]:
+) -> list:
     """Extract BC transitions from a successful episode."""
     if episode_log["result"] != "goal_reached":
         return []
@@ -748,11 +760,10 @@ def _collect_bc_from_episode(
             ),
             done=(i == n - 1),
             level=level,
-            stage_name=stage_name,
+            stage_name=f"{stage_name}_{level_name}",
         ))
 
     return bc_transitions
-
 
 # ═══════════════════════════════════════════════════════
 # Evaluate with BC collection
@@ -813,7 +824,15 @@ def evaluate(config: dict, collect_bc: bool = False):
     all_results = {}
     all_bc_transitions: dict[str, list[DroneBCTransition]] = {}
 
-    for stage in eval_stages:
+    np.random.seed(eval_seeds[0] if eval_seeds else 44)
+
+    for stage_idx, stage in enumerate(eval_stages):
+        # Resolve level reference
+        level_ref = stage.get("level")
+        if level_ref:
+            level_cfg = resolve_level(config, level_ref)
+            stage = {**level_cfg, **stage}
+
         stage_name = stage["name"]
         episodes = stage.get("episodes", 100)
 
@@ -840,12 +859,13 @@ def evaluate(config: dict, collect_bc: bool = False):
                 if collect_bc and result == "goal_reached":
                     bc_trans = _collect_bc_from_episode(
                         controller, episode_log, stage_name,
-                        level=0,
+                        level=stage_idx,
+                        level_name=stage.get("level", stage_name),
                         min_steps=bc_min_steps,
                         max_steps=bc_max_steps,
                     )
                     stage_bc.extend(bc_trans)
-
+                    
                 status = "✅" if result == "goal_reached" else "❌"
                 sr_so_far = sum(
                     1 for r in results if r == "goal_reached"
@@ -948,10 +968,25 @@ def heur_evaluate(config: dict):
     ctrl_cfg["mode"] = "eval"
     ctrl_cfg["eval_epsilon"] = 1.0  # pure heuristic
 
-    controller = DroneControllerVel.load(
-        str(checkpoint_dir), agent_id="drone_0",
-        config=ctrl_cfg,
-    )
+    # Load Q-store if available, otherwise create fresh
+    if (checkpoint_dir / "config.json").exists():
+        controller = DroneControllerVel.load(
+            str(checkpoint_dir), agent_id="drone_0",
+            config=ctrl_cfg,
+        )
+        logger.info(
+            "Loaded controller from %s", checkpoint_dir,
+        )
+    else:
+        controller = DroneControllerVel(
+            agent_id="drone_0", config=ctrl_cfg,
+        )
+        logger.info(
+            "No checkpoint found at %s — "
+            "using fresh controller (pure heuristic)",
+            checkpoint_dir,
+        )
+
     controller.mode = "eval"
     controller._total_episodes = 0
     controller._total_steps = 0
@@ -960,6 +995,19 @@ def heur_evaluate(config: dict):
         "goal_reached": 0, "collision": 0,
         "out_of_bounds": 0, "timeout": 0,
     }
+
+    # ── Step logger for debugging ──
+    if log_cfg.get("debug", False):
+        log_dir_path = Path(
+            log_cfg.get("output_dir", "results/drone_vel")
+        )
+        step_logger = StepLogger(
+            output_dir=str(log_dir_path / "debug" / "heur_eval"),
+            console_every=log_cfg.get("log_every", 50),
+            enabled=True,
+        )
+        controller.set_step_logger(step_logger)
+        logger.info("Debug step logging ENABLED for heur_eval")
 
     logger.info(
         "Heuristic eval: eval_epsilon=%.2f (pure heuristic)",
@@ -979,7 +1027,15 @@ def heur_evaluate(config: dict):
     all_results = {}
     all_bc_transitions: dict[str, list[DroneBCTransition]] = {}
 
-    for stage in eval_stages:
+    np.random.seed(eval_seeds[0] if eval_seeds else 44)
+
+    for stage_idx, stage in enumerate(eval_stages):
+        # Resolve level reference
+        level_ref = stage.get("level")
+        if level_ref:
+            level_cfg = resolve_level(config, level_ref)
+            stage = {**level_cfg, **stage}
+
         stage_name = stage["name"]
         episodes = stage.get("episodes", 100)
 
@@ -1003,7 +1059,8 @@ def heur_evaluate(config: dict):
                 if result == "goal_reached":
                     bc_trans = _collect_bc_from_episode(
                         controller, episode_log, stage_name,
-                        level=0,
+                        level=stage_idx,
+                        level_name=stage.get("level", stage_name),
                         min_steps=bc_min_steps,
                         max_steps=bc_max_steps,
                     )
@@ -1085,6 +1142,58 @@ def heur_evaluate(config: dict):
 # ═══════════════════════════════════════════════════════
 # BC Training
 # ═══════════════════════════════════════════════════════
+def _balance_bc_by_level(
+    transitions: list,
+    level_weights: dict,
+    total_target: int = 0,
+) -> list:
+    """Balance BC transitions by level with weights."""
+    from collections import Counter
+
+    by_level: dict[int, list] = {}
+    for tr in transitions:
+        by_level.setdefault(tr.level, []).append(tr)
+
+    if total_target <= 0:
+        total_target = len(transitions)
+
+    weights = {}
+    for level_idx in by_level:
+        level_name = f"L{level_idx}"
+        weights[level_idx] = level_weights.get(level_name, 1.0)
+
+    total_weight = sum(weights.values())
+    if total_weight < 1e-8:
+        return transitions
+
+    balanced = []
+    for level_idx in sorted(by_level.keys()):
+        trs = by_level[level_idx]
+        w = weights.get(level_idx, 1.0)
+        target = int(total_target * w / total_weight)
+        target = max(target, min(len(trs), 50))
+
+        if len(trs) >= target:
+            indices = np.random.permutation(len(trs))[:target]
+            sampled = [trs[i] for i in indices]
+        else:
+            indices = np.random.choice(
+                len(trs), target, replace=True,
+            )
+            sampled = [trs[i] for i in indices]
+
+        balanced.extend(sampled)
+        logger.info(
+            "BC balance L%d: %d → %d (weight=%.1f)",
+            level_idx, len(trs), len(sampled), w,
+        )
+
+    np.random.shuffle(balanced)
+    logger.info(
+        "BC balanced: %d → %d transitions",
+        len(transitions), len(balanced),
+    )
+    return balanced
 
 def train_bc(config: dict):
     """Train BC model from collected eval transitions."""
@@ -1141,6 +1250,12 @@ def train_bc(config: dict):
 
     all_transitions = heuristic_transitions + qstore_used
     np.random.shuffle(all_transitions)
+    # Balance by level weights
+    level_weights = bc_cfg.get("level_weights", {})
+    if level_weights and all_transitions:
+        all_transitions = _balance_bc_by_level(
+            all_transitions, level_weights,
+        )
 
     logger.info(
         "BC data: %d heuristic + %d Q-store (%.0f%%) = %d total",
@@ -1204,8 +1319,12 @@ def train_bc(config: dict):
 # ═══════════════════════════════════════════════════════
 
 def train_sac(config: dict):
-    """Train SAC online in PyBulletDroneEnv with BC warm-start."""
-    from drone.drone_sac_trainer import DroneSACTrainer
+    """Train SAC online in PyBulletDroneEnv with BC warm-start.
+
+    Uses curriculum levels from config with promotion.
+    BC lambda resets on promotion, actor warmup per level.
+    """
+    from drone.drone_sac_trainer import DroneSACTrainer, RewardNormalizer
     import torch
 
     log_cfg = config.get("logging", {})
@@ -1222,9 +1341,42 @@ def train_sac(config: dict):
     sac_log_dir.mkdir(parents=True, exist_ok=True)
 
     rl_cfg = config["rl_config"]
-    max_steps = rl_cfg["max_steps_per_goal"]
 
-    # ── Create SAC trainer ──
+    # ══════════════════════════════════════════════════
+    # Config
+    # ══════════════════════════════════════════════════
+    curriculum_levels = get_curriculum_levels(config)
+    if not curriculum_levels:
+        logger.error("No curriculum_levels defined in config")
+        return None
+
+    total_episodes = sac_cfg.get("total_episodes", 5000)
+    promote_threshold = sac_cfg.get("promote_threshold", 0.7)
+    promote_window = sac_cfg.get("promote_window", 50)
+
+    use_cql = sac_cfg.get("use_cql", True)
+    cql_alpha = sac_cfg.get("cql_alpha", 0.5)
+    eval_every = sac_cfg.get("eval_every", 100)
+    eval_episodes = sac_cfg.get("eval_episodes", 50)
+    update_every = sac_cfg.get("update_every", 4)
+    save_every = sac_cfg.get("save_every", 500)
+    print_every = sac_cfg.get("print_every", 50)
+    sac_max_steps = sac_cfg.get("max_steps_per_episode", 2000)
+    sac_seed = config.get("sac_seed", config["seed"] + 100)
+
+    actor_warmup_episodes = sac_cfg.get(
+        "actor_warmup_episodes", 100,
+    )
+    actor_warmup_per_level = sac_cfg.get(
+        "actor_warmup_per_level", 50,
+    )
+    bc_lambda_on_promote = sac_cfg.get(
+        "bc_lambda_on_promote", 1.5,
+    )
+
+    # ══════════════════════════════════════════════════
+    # Create SAC trainer
+    # ══════════════════════════════════════════════════
     trainer = DroneSACTrainer(
         state_dim=28,
         num_actions=rl_cfg.get("num_actions", 13),
@@ -1233,13 +1385,17 @@ def train_sac(config: dict):
         batch_size=sac_cfg.get("batch_size", 256),
         buffer_capacity=sac_cfg.get("buffer_capacity", 1_000_000),
         bc_buffer_capacity=sac_cfg.get("bc_buffer_capacity", 50_000),
-        elite_buffer_capacity=sac_cfg.get("elite_buffer_capacity", 100_000),
+        elite_buffer_capacity=sac_cfg.get(
+            "elite_buffer_capacity", 100_000,
+        ),
         lr_actor=sac_cfg.get("lr_actor", 3e-4),
         lr_critic=sac_cfg.get("lr_critic", 3e-4),
         lr_alpha=sac_cfg.get("lr_alpha", 3e-4),
     )
 
-    # ── BC warm-start ──
+    # ══════════════════════════════════════════════════
+    # BC warm-start
+    # ══════════════════════════════════════════════════
     bc_model_dir = str(checkpoint_dir / "bc_model")
     bc_data_path = str(checkpoint_dir / "bc_model" / "bc_data.pkl")
 
@@ -1247,8 +1403,8 @@ def train_sac(config: dict):
         trainer.load_bc(
             bc_model_dir=bc_model_dir,
             bc_data_path=bc_data_path,
-            bc_lambda_init=sac_cfg.get("bc_lambda_init", 5.0),
-            bc_lambda_min=sac_cfg.get("bc_lambda_min", 0.5),
+            bc_lambda_init=sac_cfg.get("bc_lambda_init", 2.0),
+            bc_lambda_min=sac_cfg.get("bc_lambda_min", 0.1),
         )
     else:
         logger.warning(
@@ -1256,457 +1412,452 @@ def train_sac(config: dict):
             bc_model_dir,
         )
 
-    # ── Training config ──
-    sac_stages = sac_cfg.get("stages", [])
-    if not sac_stages:
-        logger.error("No sac_training.stages defined")
-        return None
+    # ══════════════════════════════════════════════════
+    # BC decay for initial phase
+    # ══════════════════════════════════════════════════
+    est_steps_per_ep = sac_max_steps // 3
+    est_updates_per_ep = est_steps_per_ep // update_every
+    initial_active = max(total_episodes - actor_warmup_episodes, 1)
+    est_actor_updates = max(
+        initial_active * est_updates_per_ep // 10, 1,
+    )
+    trainer.setup_bc_decay(est_actor_updates)
 
-    use_cql = sac_cfg.get("use_cql", True)
-    cql_alpha = sac_cfg.get("cql_alpha", 1.0)
-    actor_warmup = sac_cfg.get("actor_warmup_episodes", 200)
-    eval_every = sac_cfg.get("eval_every", 200)
-    eval_episodes = sac_cfg.get("eval_episodes", 50)
-    update_every = sac_cfg.get("update_every", 4)
-    save_every = sac_cfg.get("save_every", 500)
-    print_every = sac_cfg.get("print_every", 50)
+    # ══════════════════════════════════════════════════
+    # Environment
+    # ══════════════════════════════════════════════════
+    initial_stage = curriculum_levels[0]
+    ctrl_cfg = build_controller_config(config, initial_stage)
 
-    sac_seed = config.get("sac_seed", config["seed"] + 100)
+    env = PyBulletDroneEnv(
+        render=config.get("render", False),
+        flight_dome_size=config["flight_dome_size"],
+        max_steps=sac_max_steps,
+        goal_reach_distance=ctrl_cfg["goal_reach_distance"],
+        initial_altitude=config["initial_altitude"],
+        ctrl_freq=config["ctrl_freq"],
+        pyb_freq=config["pyb_freq"],
+    )
 
-    # ── Best model tracking ──
-    total_episodes_done = 0
+    controller = DroneControllerVel(
+        agent_id="sac_train",
+        config={**rl_cfg, "mode": "eval"},
+    )
+
+    # ══════════════════════════════════════════════════
+    # Tracking
+    # ══════════════════════════════════════════════════
+    reward_normalizer = RewardNormalizer(clip=5.0)
+    np.random.seed(sac_seed)
+
+    current_level = 0
+    promote_window_buf: list[bool] = []
+    actor_warmup_until = actor_warmup_episodes
+
     best_eval_sr = 0.0
     best_state_dict = None
     best_critic_dict = None
     best_critic_target_dict = None
     best_extra = None
 
-    all_stage_summaries = []
-    t_total = time.time()
+    stage_logs: list[dict] = []
+    all_eval_log: list[dict] = []
+    rolling = deque(maxlen=50)
+    total_goals = 0
+    steps_since_update = 0
+    t_start = time.time()
+
+    # Per-level tracking
+    level_goals: dict[int, int] = {}
+    level_episodes: dict[int, int] = {}
 
     logger.info(
-        "SAC training: %d stages, BC lambda=%.1f→%.1f, "
-        "CQL=%s (alpha=%.1f), actor_warmup=%d, seed=%d",
-        len(sac_stages),
-        trainer.bc_lambda_init,
-        trainer.bc_lambda_min,
-        use_cql, cql_alpha, actor_warmup, sac_seed,
+        "SAC training: %d levels, %d episodes, "
+        "promote=%.0f%%/%d, bc=%.1f→%.1f, "
+        "actor_warmup=%d (+%d/level), "
+        "gamma=%.2f, CQL=%s(%.1f), seed=%d",
+        len(curriculum_levels), total_episodes,
+        promote_threshold * 100, promote_window,
+        trainer.bc_lambda_init, trainer.bc_lambda_min,
+        actor_warmup_episodes, actor_warmup_per_level,
+        sac_cfg.get("gamma", 0.95),
+        use_cql, cql_alpha, sac_seed,
     )
-
-    from drone.drone_sac_trainer import RewardNormalizer
-    reward_normalizer = RewardNormalizer(clip=5.0)
-    sac_max_steps = sac_cfg.get("max_steps_per_episode", 2000)
-    
-    # ══════════════════════════════════════════════════
-    # Stage loop
-    # ══════════════════════════════════════════════════
-    for stage_idx, stage in enumerate(sac_stages):
-        stage_name = stage["name"]
-        episodes = stage["episodes"]
-
+    for i, lvl in enumerate(curriculum_levels):
         logger.info(
-            "\n%s\nSAC STAGE %d: %s (%d episodes)\n%s",
-            "=" * 60, stage_idx, stage_name, episodes, "=" * 60,
+            "  L%d: %s (dist=%.0f-%.0f, obs=%s/%d, trap=%.0f%%)",
+            i, lvl.get("name", ""),
+            lvl.get("min_dist", 0), lvl.get("max_dist", 0),
+            lvl.get("obstacles", False),
+            lvl.get("num_obstacles", 0),
+            lvl.get("trap_ratio", 0) * 100,
         )
 
-        # BC decay for this stage
-        est_steps_per_ep = max_steps // 3
-        est_updates_per_ep = est_steps_per_ep // update_every
-        warmup_remaining = max(
-            actor_warmup - total_episodes_done, 0,
+    # ══════════════════════════════════════════════════
+    # Main episode loop
+    # ══════════════════════════════════════════════════
+    for ep in range(1, total_episodes + 1):
+        current_stage = curriculum_levels[current_level]
+        level_name = current_stage.get("name", f"L{current_level}")
+        ep_seed = sac_seed + ep
+
+        # ── Generate episode ──
+        sensor_data = env.reset()
+        pos = np.array(sensor_data["position"])
+
+        goal_pose = generate_goal(
+            current_stage, ep, pos,
+            env._dome_size, ep_seed,
         )
-        active_episodes = max(episodes - warmup_remaining, 1)
-        est_actor_updates = max(
-            active_episodes * est_updates_per_ep // 10, 1,
+        obstacles = generate_obstacles(
+            current_stage, ep, pos,
+            goal_pose[:3], ep_seed,
         )
-        trainer.setup_bc_decay(est_actor_updates)
+        env.set_goal(goal_pose)
+        env.spawn_obstacles(obstacles)
 
-        # Environment
-        ctrl_cfg = build_controller_config(config, stage)
-        env = PyBulletDroneEnv(
-            render=config.get("render", False),
-            flight_dome_size=config["flight_dome_size"],
-            max_steps=max_steps,
-            goal_reach_distance=ctrl_cfg["goal_reach_distance"],
-            initial_altitude=config["initial_altitude"],
-            ctrl_freq=config["ctrl_freq"],
-            pyb_freq=config["pyb_freq"],
-        )
+        sensor_data = env.get_sensor_data()
+        start_dist = float(sensor_data["distance_to_goal"])
+        controller.set_new_goal(goal_pose, pos)
 
-        # Controller for state computation
-        controller = DroneControllerVel(
-            agent_id="sac_train",
-            config={**rl_cfg, "mode": "eval"},
-        )
+        prev_state_norm = None
+        prev_action = None
+        ep_steps = 0
+        termination = "timeout"
+        success = False
 
-        np.random.seed(sac_seed + stage_idx * 10000)
+        # ── Step loop ──
+        for step in range(sac_max_steps):
+            state = controller._compute_state(sensor_data)
+            state_norm = trainer.normalize_state(state)
 
-        # ── Per-stage tracking ──
-        stage_logs: list[dict] = []
-        eval_log: list[dict] = []
-        rolling = deque(maxlen=50)
-        stage_goals = 0
-        t_start = time.time()
-        steps_since_update = 0
+            # SAC action
+            state_t = torch.FloatTensor(
+                state_norm.astype(np.float32),
+            ).unsqueeze(0)
+            with torch.no_grad():
+                action, _, _ = trainer.actor.sample(state_t)
+            action_idx = int(action[0].item())
 
-        # ══════════════════════════════════════════════
-        # Episode loop
-        # ══════════════════════════════════════════════
-        for ep in range(1, episodes + 1):
-            total_episodes_done += 1
-
-            sensor_data = env.reset()
-            pos = np.array(sensor_data["position"])
-
-            goal_pose = generate_goal(
-                stage, ep, pos, env._dome_size,
-                sac_seed + stage_idx * 10000,
-            )
-            obstacles = generate_obstacles(
-                stage, ep, pos, goal_pose[:3],
-                sac_seed + stage_idx * 10000,
-            )
-            env.set_goal(goal_pose)
-            env.spawn_obstacles(obstacles)
-
-            sensor_data = env.get_sensor_data()
-            start_dist = float(sensor_data["distance_to_goal"])
-            controller.set_new_goal(goal_pose, pos)
-
-            prev_state_norm = None
-            prev_action = None
-            ep_reward = 0.0
-            ep_steps = 0
-            termination = "timeout"
-            success = False
-
-            # ── Step loop ──
-            for step in range(sac_max_steps):
-                state = controller._compute_state(sensor_data)
-                state_norm = trainer.normalize_state(state)
-
-                # SAC action
-                state_t = torch.FloatTensor(
-                    state_norm.astype(np.float32),
-                ).unsqueeze(0)
-                with torch.no_grad():
-                    action, _, _ = trainer.actor.sample(state_t)
-                action_idx = int(action[0].item())
-
-                # Store previous transition
-                if prev_state_norm is not None:
-                    prev_reward = float(
-                        controller._episode_transitions[-1]["reward"]
-                        if controller._episode_transitions
-                        else 0.0
-                    )
-                    norm_reward = reward_normalizer.normalize(
-                        prev_reward,
-                    )
-                    trainer.buffer.add(
-                        state=prev_state_norm,
-                        action=prev_action,
-                        reward=norm_reward,
-                        next_state=state_norm,
-                        done=False,
-                    )
-
-                # Execute
-                sensor_data = env.step_discrete(
-                    action_idx, controller.action_space,
-                )
-
-                # Controller tracks for reward
-                controller.update_only(
-                    np.array(sensor_data["position"]),
-                    sensor_data, action_idx,
-                    "sac", "sac_training",
-                )
-
-                prev_state_norm = state_norm.copy()
-                prev_action = action_idx
-                ep_steps = step + 1
-
-                # SAC update
-                steps_since_update += 1
-                if (
-                    steps_since_update >= update_every
-                    and trainer.buffer.online_size
-                    >= trainer.batch_size
-                ):
-                    actor_active = (
-                        total_episodes_done >= actor_warmup
-                    )
-                    trainer.update_step(
-                        use_cql=use_cql,
-                        cql_alpha=cql_alpha,
-                        actor_warmup=(
-                            0 if actor_active else 999999
-                        ),
-                        online_ratio=0.5,
-                        bc_ratio=0.25,
-                        elite_ratio=0.25,
-                    )
-                    steps_since_update = 0
-
-                # Termination
-                done, termination = (
-                    controller._check_termination(sensor_data)
-                )
-                if done:
-                    break
-
-            # Terminal transition
+            # Store previous transition
             if prev_state_norm is not None:
-                terminal_state = controller._compute_state(
-                    sensor_data,
-                )
-                terminal_norm = trainer.normalize_state(
-                    terminal_state,
-                )
-                terminal_reward = float(
+                prev_reward = float(
                     controller._episode_transitions[-1]["reward"]
                     if controller._episode_transitions
                     else 0.0
                 )
-                norm_terminal_reward = reward_normalizer.normalize(
-                    terminal_reward,
+                norm_reward = reward_normalizer.normalize(
+                    prev_reward,
                 )
                 trainer.buffer.add(
                     state=prev_state_norm,
                     action=prev_action,
-                    reward=norm_terminal_reward,
-                    next_state=terminal_norm,
-                    done=True,
+                    reward=norm_reward,
+                    next_state=state_norm,
+                    done=False,
                 )
 
-            if termination is None:
-                termination = "timeout"
-            success = (termination == "goal_reached")
-            # Elite: add successful episode transitions
-            if success and controller._episode_transitions:
-                transitions = controller._episode_transitions
-                n_tr = len(transitions)
-                for i, tr in enumerate(transitions):
-                    tr_state = trainer.normalize_state(
-                        np.array(tr["state"], dtype=np.float32),
+            # Execute
+            sensor_data = env.step_discrete(
+                action_idx, controller.action_space,
+            )
+
+            # Controller tracks for reward/termination
+            controller.update_only(
+                np.array(sensor_data["position"]),
+                sensor_data, action_idx,
+                "sac", "sac_training",
+            )
+
+            prev_state_norm = state_norm.copy()
+            prev_action = action_idx
+            ep_steps = step + 1
+
+            # SAC update
+            steps_since_update += 1
+            if (
+                steps_since_update >= update_every
+                and trainer.buffer.online_size
+                >= trainer.batch_size
+            ):
+                actor_active = (ep >= actor_warmup_until)
+                trainer.update_step(
+                    use_cql=use_cql,
+                    cql_alpha=cql_alpha,
+                    actor_warmup=(
+                        0 if actor_active else 999999
+                    ),
+                    online_ratio=0.5,
+                    bc_ratio=0.25,
+                    elite_ratio=0.25,
+                )
+                steps_since_update = 0
+
+            # Termination
+            done, termination = (
+                controller._check_termination(sensor_data)
+            )
+            if done:
+                break
+
+        # ── Terminal transition ──
+        if prev_state_norm is not None:
+            terminal_state = controller._compute_state(
+                sensor_data,
+            )
+            terminal_norm = trainer.normalize_state(
+                terminal_state,
+            )
+            terminal_reward = float(
+                controller._episode_transitions[-1]["reward"]
+                if controller._episode_transitions
+                else 0.0
+            )
+            norm_terminal_reward = reward_normalizer.normalize(
+                terminal_reward,
+            )
+            trainer.buffer.add(
+                state=prev_state_norm,
+                action=prev_action,
+                reward=norm_terminal_reward,
+                next_state=terminal_norm,
+                done=True,
+            )
+
+        # ── Result ──
+        success = (termination == "goal_reached")
+        if success:
+            total_goals += 1
+            level_goals[current_level] = (
+                level_goals.get(current_level, 0) + 1
+            )
+        level_episodes[current_level] = (
+            level_episodes.get(current_level, 0) + 1
+        )
+
+        # ── Elite from successful episodes ──
+        if success and controller._episode_transitions:
+            transitions = controller._episode_transitions
+            n_tr = len(transitions)
+            for i, tr in enumerate(transitions):
+                tr_state = trainer.normalize_state(
+                    np.array(tr["state"], dtype=np.float32),
+                )
+                tr_reward = reward_normalizer.normalize(
+                    float(tr["reward"]),
+                )
+                if i + 1 < n_tr:
+                    tr_next = trainer.normalize_state(
+                        np.array(
+                            transitions[i + 1]["state"],
+                            dtype=np.float32,
+                        ),
                     )
-                    tr_reward = reward_normalizer.normalize(
-                        float(tr["reward"]),
-                    )
-                    if i + 1 < n_tr:
-                        tr_next = trainer.normalize_state(
-                            np.array(
-                                transitions[i + 1]["state"],
-                                dtype=np.float32,
-                            ),
-                        )
-                        tr_done = False
-                    else:
-                        tr_next = terminal_norm
-                        tr_done = True
+                    tr_done = False
+                else:
+                    tr_next = terminal_norm
+                    tr_done = True
+                trainer.buffer.add_elite(
+                    state=tr_state,
+                    action=int(tr["action"]),
+                    reward=tr_reward,
+                    next_state=tr_next,
+                    done=tr_done,
+                )
 
-                    trainer.buffer.add_elite(
-                        state=tr_state,
-                        action=int(tr["action"]),
-                        reward=tr_reward,
-                        next_state=tr_next,
-                        done=tr_done,
-                    )
-                    
-            if success:
-                stage_goals += 1
-            rolling.append(1 if success else 0)
-            sr = sum(rolling) / len(rolling)
-            ep_reward = controller._episode_reward
+        rolling.append(1 if success else 0)
+        sr = sum(rolling) / len(rolling)
+        ep_reward = controller._episode_reward
+        final_dist = float(sensor_data["distance_to_goal"])
 
-            final_dist = float(sensor_data["distance_to_goal"])
+        # ── Episode log ──
+        buf_stats = trainer.buffer.get_stats()
+        ep_log = {
+            "episode": ep,
+            "level": current_level,
+            "level_name": level_name,
+            "success": success,
+            "termination": termination,
+            "steps": ep_steps,
+            "reward": round(ep_reward, 2),
+            "start_distance": round(start_dist, 4),
+            "final_distance": round(final_dist, 4),
+            "alpha": round(trainer.alpha, 4),
+            "bc_lambda": round(trainer.bc_lambda, 4),
+            "buffer_online": buf_stats["online_size"],
+            "buffer_bc": buf_stats["bc_size"],
+            "buffer_elite": buf_stats["elite_size"],
+            "total_updates": trainer.total_updates,
+            "actor_active": ep >= actor_warmup_until,
+            "reward_norm_mean": round(
+                reward_normalizer.mean, 2,
+            ),
+            "reward_norm_std": round(
+                np.sqrt(max(reward_normalizer.var, 0)), 2,
+            ),
+        }
+        stage_logs.append(ep_log)
 
-            buf_stats = trainer.buffer.get_stats()
-            f"buf={buf_stats['online_size']}"
-            f"+{buf_stats['bc_size']}bc"
-            f"+{buf_stats['elite_size']}el | "
-            f"r_norm={reward_normalizer.get_stats()['mean']:+.1f}"
-            f"±{reward_normalizer.get_stats()['std']:.1f} | "
+        # ── Print ──
+        if ep % print_every == 0:
+            elapsed = time.time() - t_start
+            lvl_ep = level_episodes.get(current_level, 0)
+            lvl_goals = level_goals.get(current_level, 0)
+            warmup_tag = (
+                " [WARMUP]" if ep < actor_warmup_until else ""
+            )
+            print(
+                f"[SAC L{current_level}:{level_name}] "
+                f"Ep {ep:4d}/{total_episodes} "
+                f"{'✅' if success else '❌'} "
+                f"{termination:15s} | "
+                f"dist: {start_dist:.1f}"
+                f"→{final_dist:.2f}m | "
+                f"steps={ep_steps:5d} "
+                f"reward={ep_reward:+7.1f} | "
+                f"SR50={sr:.0%} "
+                f"lvl={lvl_goals}/{lvl_ep} | "
+                f"α={trainer.alpha:.3f} "
+                f"bc={trainer.bc_lambda:.3f} "
+                f"buf={buf_stats['online_size']}"
+                f"+{buf_stats['bc_size']}bc"
+                f"+{buf_stats['elite_size']}el | "
+                f"r_norm="
+                f"{reward_normalizer.get_stats()['mean']:+.1f}"
+                f"±{reward_normalizer.get_stats()['std']:.1f}"
+                f"{warmup_tag} | "
+                f"{elapsed:.0f}s"
+            )
 
-            # ── Episode log ──
-            ep_log = {
-                "episode": total_episodes_done,
-                "stage": stage_name,
-                "stage_ep": ep,
-                "success": success,
-                "termination": termination,
-                "steps": ep_steps,
-                "reward": round(ep_reward, 2),
-                "start_distance": round(start_dist, 4),
-                "final_distance": round(final_dist, 4),
+        # ── Periodic eval ──
+        if (
+            ep % eval_every == 0
+            and ep >= actor_warmup_until
+        ):
+            eval_sr = _eval_sac_quick(
+                config, trainer,
+                num_episodes=eval_episodes,
+                eval_stage=current_stage,
+            )
+            eval_entry = {
+                "episode": ep,
+                "level": current_level,
+                "level_name": level_name,
+                "eval_sr": round(eval_sr, 4),
+                "best_sr": round(best_eval_sr, 4),
                 "alpha": round(trainer.alpha, 4),
                 "bc_lambda": round(trainer.bc_lambda, 4),
-                "buffer_size": len(trainer.buffer),
-                "total_updates": trainer.total_updates,
-                "actor_active": total_episodes_done >= actor_warmup,
-                "buffer_online": buf_stats["online_size"],
-                "buffer_bc": buf_stats["bc_size"],
-                "buffer_elite": buf_stats["elite_size"],
-                "reward_norm_mean": round(
-                    reward_normalizer.mean, 2,
-                ),
-                "reward_norm_std": round(
-                    np.sqrt(max(reward_normalizer.var, 0)), 2,
-                ),
             }
-            stage_logs.append(ep_log)
+            all_eval_log.append(eval_entry)
 
-            # ── Print ──
-            if ep % print_every == 0:
-                elapsed = time.time() - t_start
-                buf_stats = trainer.buffer.get_stats()
-                print(
-                    f"[SAC {stage_name}] "
-                    f"Ep {ep:4d}/{episodes} "
-                    f"{'✅' if success else '❌'} "
-                    f"{termination:15s} | "
-                    f"dist: {start_dist:.1f}"
-                    f"→{final_dist:.2f}m | "
-                    f"steps={ep_steps:5d} "
-                    f"reward={ep_reward:+7.1f} | "
-                    f"SR50={sr:.0%} "
-                    f"goals={stage_goals}/{ep} | "
-                    f"α={trainer.alpha:.3f} "
-                    f"bc={trainer.bc_lambda:.3f} "
-                    f"buf={buf_stats['online_size']}"
-                    f"+{buf_stats['bc_size']}bc"
-                    f"+{buf_stats['elite_size']}el | "
-                    f"r_norm={reward_normalizer.get_stats()['mean']:+.1f}"
-                    f"±{reward_normalizer.get_stats()['std']:.1f} | "
-                    f"{elapsed:.0f}s"
-                )
+            logger.info(
+                "SAC eval at ep %d (L%d:%s): SR=%.1f%% "
+                "(best=%.1f%%)",
+                ep, current_level, level_name,
+                eval_sr * 100, best_eval_sr * 100,
+            )
 
-            # ── Periodic eval ──ы
-            if (
-                ep % eval_every == 0
-                and total_episodes_done >= actor_warmup
-            ):
-                eval_sr = _eval_sac_quick(
-                    config, trainer, num_episodes=eval_episodes, eval_stage=stage,
-                )
-                eval_entry = {
-                    "episode": total_episodes_done,
-                    "stage": stage_name,
-                    "eval_sr": round(eval_sr, 4),
-                    "best_sr": round(best_eval_sr, 4),
-                    "alpha": round(trainer.alpha, 4),
-                    "bc_lambda": round(trainer.bc_lambda, 4),
+            if eval_sr > best_eval_sr:
+                best_eval_sr = eval_sr
+                best_state_dict = {
+                    k: v.clone()
+                    for k, v
+                    in trainer.actor.state_dict().items()
                 }
-                eval_log.append(eval_entry)
-
+                best_critic_dict = {
+                    k: v.clone()
+                    for k, v
+                    in trainer.critic.state_dict().items()
+                }
+                best_critic_target_dict = {
+                    k: v.clone()
+                    for k, v
+                    in trainer.critic_target.state_dict().items()
+                }
+                best_extra = {
+                    "total_updates": trainer.total_updates,
+                    "bc_lambda": trainer.bc_lambda,
+                    "log_alpha": (
+                        trainer.log_alpha.detach().clone()
+                    ),
+                    "eval_sr": eval_sr,
+                    "episode": ep,
+                    "level": current_level,
+                }
+                trainer.save(str(sac_save_dir / "best"))
                 logger.info(
-                    "SAC eval at ep %d: SR=%.1f%% (best=%.1f%%)",
-                    total_episodes_done,
-                    eval_sr * 100,
+                    "New best SAC: SR=%.1f%% at L%d:%s",
+                    eval_sr * 100, current_level, level_name,
+                )
+
+        # ── Periodic save ──
+        if ep % save_every == 0:
+            trainer.save(str(sac_save_dir / "latest"))
+
+        # ══════════════════════════════════════════════
+        # Curriculum promotion
+        # ══════════════════════════════════════════════
+        promote_window_buf.append(success)
+        if len(promote_window_buf) > promote_window:
+            promote_window_buf.pop(0)
+
+        if (
+            len(promote_window_buf) == promote_window
+            and current_level < len(curriculum_levels) - 1
+        ):
+            rate = (
+                sum(promote_window_buf) / promote_window
+            )
+            if rate >= promote_threshold:
+                current_level += 1
+                promote_window_buf = []
+
+                # Fix 1: BC lambda reset
+                trainer.bc_lambda = max(
+                    trainer.bc_lambda,
+                    bc_lambda_on_promote,
+                )
+
+                # Fix 2: Actor warmup for new level
+                actor_warmup_until = ep + actor_warmup_per_level
+
+                # Fix 3: BC decay recalculate
+                remaining = total_episodes - ep
+                est_remaining_updates = max(
+                    (remaining - actor_warmup_per_level)
+                    * (sac_max_steps // 3)
+                    // update_every // 10,
+                    1,
+                )
+                trainer.setup_bc_decay(est_remaining_updates)
+
+                # Save per-level best for diagnostics
+                if best_state_dict is not None:
+                    prev_level = current_level - 1
+                    trainer.save(
+                        str(sac_save_dir / f"best_L{prev_level}")
+                    )
+                    logger.info(
+                        "Saved best L%d model (SR=%.1f%%)",
+                        prev_level, best_eval_sr * 100,
+                    )
+                # NOT resetting best — new level must beat it
+
+                new_level = curriculum_levels[current_level]
+                logger.info(
+                    "🎓 SAC promoted to L%d:%s at ep %d "
+                    "(rate=%.3f, bc→%.3f, "
+                    "actor_warmup_until=%d, "
+                    "bc_decay for %d remaining eps, "
+                    "best_to_beat=%.1f%%)",
+                    current_level,
+                    new_level.get("name", ""),
+                    ep, rate,
+                    trainer.bc_lambda,
+                    actor_warmup_until,
+                    remaining,
                     best_eval_sr * 100,
                 )
-
-                if eval_sr > best_eval_sr:
-                    best_eval_sr = eval_sr
-                    best_state_dict = {
-                        k: v.clone()
-                        for k, v in trainer.actor.state_dict().items()
-                    }
-                    best_critic_dict = {
-                        k: v.clone()
-                        for k, v in trainer.critic.state_dict().items()
-                    }
-                    best_critic_target_dict = {
-                        k: v.clone()
-                        for k, v
-                        in trainer.critic_target.state_dict().items()
-                    }
-                    best_extra = {
-                        "total_updates": trainer.total_updates,
-                        "bc_lambda": trainer.bc_lambda,
-                        "log_alpha": trainer.log_alpha.detach().clone(),
-                        "eval_sr": eval_sr,
-                        "episode": total_episodes_done,
-                    }
-                    trainer.save(str(sac_save_dir / "best"))
-                    logger.info(
-                        "New best SAC: SR=%.1f%%",
-                        eval_sr * 100,
-                    )
-
-            # ── Periodic save ──
-            if ep % save_every == 0:
-                trainer.save(str(sac_save_dir / "latest"))
-
-        # ══════════════════════════════════════════════
-        # Stage summary
-        # ══════════════════════════════════════════════
-        stage_sr = stage_goals / max(episodes, 1)
-        stage_collisions = sum(
-            1 for l in stage_logs
-            if l["termination"] == "collision"
-        )
-        stage_timeouts = sum(
-            1 for l in stage_logs
-            if l["termination"] == "timeout"
-        )
-        stage_elapsed = time.time() - t_start
-
-        stage_summary = {
-            "stage_name": stage_name,
-            "stage_index": stage_idx,
-            "episodes": episodes,
-            "total_goals": stage_goals,
-            "success_rate": round(stage_sr, 3),
-            "collisions": stage_collisions,
-            "timeouts": stage_timeouts,
-            "avg_reward": round(
-                sum(l["reward"] for l in stage_logs)
-                / max(episodes, 1), 1,
-            ),
-            "avg_steps": round(
-                sum(l["steps"] for l in stage_logs)
-                / max(episodes, 1), 1,
-            ),
-            "final_alpha": round(trainer.alpha, 4),
-            "final_bc_lambda": round(trainer.bc_lambda, 4),
-            "buffer_size": len(trainer.buffer),
-            "total_updates": trainer.total_updates,
-            "best_eval_sr": round(best_eval_sr, 4),
-            "time_seconds": round(stage_elapsed, 1),
-            "sr_last_50": round(
-                sum(rolling) / max(len(rolling), 1), 3,
-            ),
-            "eval_history": eval_log,
-        }
-        all_stage_summaries.append(stage_summary)
-
-        # Save per-stage files
-        stage_log_dir = sac_log_dir / stage_name
-        stage_log_dir.mkdir(parents=True, exist_ok=True)
-
-        with (stage_log_dir / "episode_log.json").open("w") as f:
-            json.dump(stage_logs, f, indent=2, cls=NumpyEncoder)
-
-        with (stage_log_dir / "eval_log.json").open("w") as f:
-            json.dump(eval_log, f, indent=2, cls=NumpyEncoder)
-
-        with (stage_log_dir / "stage_summary.json").open("w") as f:
-            json.dump(stage_summary, f, indent=2, cls=NumpyEncoder)
-
-        env.close()
-
-        print(
-            f"\n{'─'*60}\n"
-            f"SAC stage '{stage_name}': "
-            f"{stage_goals}/{episodes} ({stage_sr:.0%}) | "
-            f"col={stage_collisions} tout={stage_timeouts} | "
-            f"best_eval={best_eval_sr:.0%} | "
-            f"α={trainer.alpha:.3f} bc={trainer.bc_lambda:.3f} | "
-            f"{stage_elapsed:.0f}s\n"
-            f"{'─'*60}\n"
-        )
 
     # ══════════════════════════════════════════════════
     # Restore best model
@@ -1724,66 +1875,112 @@ def train_sac(config: dict):
             requires_grad=True,
         )
         logger.info(
-            "Restored best SAC (eval_sr=%.1f%% at ep %d)",
+            "Restored best SAC (SR=%.1f%% at L%d ep %d)",
             best_extra["eval_sr"] * 100,
+            best_extra["level"],
             best_extra["episode"],
         )
     else:
-        logger.info("No eval checkpoint — keeping last model")
+        logger.info(
+            "No eval checkpoint — keeping last model"
+        )
 
-    # ── Final save (best model) ──
+    # ══════════════════════════════════════════════════
+    # Final save
+    # ══════════════════════════════════════════════════
     trainer.save(str(sac_save_dir / "final"))
     trainer.save(str(sac_save_dir / "latest"))
 
-    total_time = time.time() - t_total
+    env.close()
 
-    # ── Summary table ──
+    total_time = time.time() - t_start
+
+    # ══════════════════════════════════════════════════
+    # Summary
+    # ══════════════════════════════════════════════════
     print(f"\n{'='*70}")
     print("SAC TRAINING COMPLETE")
     print(f"{'='*70}")
     print(
-        f"{'Stage':<20s} {'SR':>6s} {'Goals':>8s} "
-        f"{'Col':>5s} {'Tout':>5s} {'AvgR':>7s} "
-        f"{'BestEval':>9s} {'Time':>6s}"
+        f"{'Level':<15s} {'Episodes':>10s} {'Goals':>8s} "
+        f"{'SR':>6s}"
     )
-    print("─" * 70)
-    for ss in all_stage_summaries:
-        print(
-            f"{ss['stage_name']:<20s} "
-            f"{ss['success_rate']:>5.0%} "
-            f"{ss['total_goals']:>4d}/{ss['episodes']:<4d}"
-            f"{ss['collisions']:>5d} "
-            f"{ss['timeouts']:>5d} "
-            f"{ss['avg_reward']:>+7.0f} "
-            f"{ss['best_eval_sr']:>8.0%} "
-            f"{ss['time_seconds']:>5.0f}s"
+    print("─" * 45)
+    for lvl_idx in sorted(level_episodes.keys()):
+        lvl_ep = level_episodes[lvl_idx]
+        lvl_g = level_goals.get(lvl_idx, 0)
+        lvl_sr = lvl_g / max(lvl_ep, 1)
+        lvl_name = curriculum_levels[lvl_idx].get(
+            "name", f"L{lvl_idx}",
         )
-    print("─" * 70)
-    print(f"Total: {total_episodes_done} episodes in {total_time:.0f}s")
+        print(
+            f"L{lvl_idx}:{lvl_name:<12s} "
+            f"{lvl_ep:>10d} "
+            f"{lvl_g:>8d} "
+            f"{lvl_sr:>5.0%}"
+        )
+    print("─" * 45)
+    print(
+        f"Total: {total_episodes} episodes, "
+        f"{total_goals} goals, "
+        f"final level L{current_level}, "
+        f"{total_time:.0f}s"
+    )
     print(f"Best eval SR: {best_eval_sr:.1%}")
     if best_extra:
-        print(f"Best model from episode: {best_extra['episode']}")
+        print(
+            f"Best model: ep {best_extra['episode']} "
+            f"at L{best_extra['level']}"
+        )
     print(f"Model: {sac_save_dir}/")
 
-    # ── Save overall summary ──
+    # ══════════════════════════════════════════════════
+    # Save logs
+    # ══════════════════════════════════════════════════
+    with (sac_log_dir / "episode_log.json").open("w") as f:
+        json.dump(stage_logs, f, indent=2, cls=NumpyEncoder)
+
+    with (sac_log_dir / "all_eval_log.json").open("w") as f:
+        json.dump(all_eval_log, f, indent=2, cls=NumpyEncoder)
+
     training_summary = {
-        "total_episodes": total_episodes_done,
+        "total_episodes": total_episodes,
+        "total_goals": total_goals,
         "total_time": round(total_time, 1),
+        "final_level": current_level,
         "best_eval_sr": round(best_eval_sr, 4),
         "best_eval_episode": (
             best_extra["episode"] if best_extra else None
         ),
+        "best_eval_level": (
+            best_extra["level"] if best_extra else None
+        ),
         "final_stats": trainer.get_stats(),
-        "stages": all_stage_summaries,
+        "reward_normalizer": reward_normalizer.get_stats(),
+        "per_level": {
+            f"L{idx}": {
+                "name": curriculum_levels[idx].get("name", ""),
+                "episodes": level_episodes.get(idx, 0),
+                "goals": level_goals.get(idx, 0),
+                "success_rate": round(
+                    level_goals.get(idx, 0)
+                    / max(level_episodes.get(idx, 1), 1),
+                    3,
+                ),
+            }
+            for idx in sorted(level_episodes.keys())
+        },
     }
     with (sac_log_dir / "training_summary.json").open("w") as f:
-        json.dump(training_summary, f, indent=2, cls=NumpyEncoder)
+        json.dump(
+            training_summary, f, indent=2, cls=NumpyEncoder,
+        )
 
     logger.info(
-        "SAC training complete: %d episodes in %.0fs, "
-        "best_eval=%.1f%%, saved to %s",
-        total_episodes_done, total_time,
-        best_eval_sr * 100, sac_save_dir,
+        "SAC complete: %d episodes, L%d, "
+        "best_eval=%.1f%%, %.0fs",
+        total_episodes, current_level,
+        best_eval_sr * 100, total_time,
     )
 
     return trainer
@@ -1927,6 +2124,50 @@ def eval_sac(config: dict):
 # Adaptive for Drones
 # ═══════════════════════════════════════════════════════
 # ── Helpers ──
+def resolve_level(config: dict, level_ref) -> dict:
+    """Resolve level reference to full level config.
+
+    Args:
+        config: Full experiment config.
+        level_ref: Either a level name string ("L0")
+            or a full dict with parameters.
+
+    Returns:
+        Dict with all level parameters.
+    """
+    if isinstance(level_ref, dict):
+        # Already a full config — check if has 'level' reference
+        if "level" in level_ref:
+            base = _find_level_by_name(
+                config, level_ref["level"],
+            )
+            # Merge: explicit params override level defaults
+            return {**base, **level_ref}
+        return level_ref
+
+    # String reference
+    return _find_level_by_name(config, level_ref)
+
+
+def _find_level_by_name(config: dict, name: str) -> dict:
+    """Find curriculum level by name."""
+    levels = config.get("curriculum_levels", [])
+    for level in levels:
+        if level.get("name") == name:
+            return dict(level)
+    raise ValueError(
+        f"Curriculum level '{name}' not found. "
+        f"Available: {[l.get('name') for l in levels]}"
+    )
+
+
+def get_curriculum_levels(config: dict) -> list[dict]:
+    """Get all curriculum levels resolved."""
+    return [
+        dict(level)
+        for level in config.get("curriculum_levels", [])
+    ]
+
 def _init_sac_normalization(sac_trainer, controller):
     """Initialize SAC state normalization from Q-store points."""
     all_states = []
@@ -2357,9 +2598,14 @@ def run_adaptive_stage(
     # ══════════════════════════════════════════════════
     # Curriculum levels
     # ══════════════════════════════════════════════════
-    curriculum_levels = stage.get("curriculum_levels", [stage])
-    if not isinstance(curriculum_levels, list):
-        curriculum_levels = [curriculum_levels]
+    # Resolve curriculum levels
+    stage_levels = stage.get("curriculum_levels")
+    if stage_levels:
+        curriculum_levels = [
+            resolve_level(config, l) for l in stage_levels
+        ]
+    else:
+        curriculum_levels = get_curriculum_levels(config)
 
     # ══════════════════════════════════════════════════
     # Tracking state
