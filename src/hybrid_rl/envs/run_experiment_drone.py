@@ -1375,6 +1375,57 @@ def train_sac(config: dict):
     )
 
     # ══════════════════════════════════════════════════
+    # Helper: flush logs to disk
+    # ══════════════════════════════════════════════════
+    def _flush_logs():
+        """Save intermediate training logs to disk."""
+        with (sac_log_dir / "episode_log.json").open("w") as f:
+            json.dump(stage_logs, f, indent=2, cls=NumpyEncoder)
+
+        with (sac_log_dir / "all_eval_log.json").open("w") as f:
+            json.dump(all_eval_log, f, indent=2, cls=NumpyEncoder)
+
+        interim_summary = {
+            "status": "in_progress",
+            "episodes_done": ep,
+            "total_episodes": total_episodes,
+            "total_goals": total_goals,
+            "elapsed_time": round(time.time() - t_start, 1),
+            "current_level": current_level,
+            "best_eval_sr": round(best_eval_sr, 4),
+            "best_eval_episode": (
+                best_extra["episode"] if best_extra else None
+            ),
+            "best_eval_level": (
+                best_extra["level"] if best_extra else None
+            ),
+            "rolling_sr": round(
+                sum(rolling) / max(len(rolling), 1), 4,
+            ),
+            "reward_normalizer": reward_normalizer.get_stats(),
+            "final_stats": trainer.get_stats(),
+            "per_level": {
+                f"L{idx}": {
+                    "name": curriculum_levels[idx].get(
+                        "name", "",
+                    ),
+                    "episodes": level_episodes.get(idx, 0),
+                    "goals": level_goals.get(idx, 0),
+                    "success_rate": round(
+                        level_goals.get(idx, 0)
+                        / max(level_episodes.get(idx, 1), 1),
+                        3,
+                    ),
+                }
+                for idx in sorted(level_episodes.keys())
+            },
+        }
+        with (sac_log_dir / "training_summary.json").open("w") as f:
+            json.dump(
+                interim_summary, f, indent=2, cls=NumpyEncoder,
+            )
+
+    # ══════════════════════════════════════════════════
     # Create SAC trainer
     # ══════════════════════════════════════════════════
     trainer = DroneSACTrainer(
@@ -1600,6 +1651,10 @@ def train_sac(config: dict):
             if done:
                 break
 
+        # ── Force timeout if step loop exhausted without done ──
+        if not done:
+            termination = "timeout"
+            
         # ── Terminal transition ──
         if prev_state_norm is not None:
             terminal_state = controller._compute_state(
@@ -1789,10 +1844,14 @@ def train_sac(config: dict):
                     "New best SAC: SR=%.1f%% at L%d:%s",
                     eval_sr * 100, current_level, level_name,
                 )
+                # Flush logs after eval
+                _flush_logs()
 
         # ── Periodic save ──
         if ep % save_every == 0:
             trainer.save(str(sac_save_dir / "latest"))
+            # Flush logs
+            _flush_logs()
 
         # ══════════════════════════════════════════════
         # Curriculum promotion
@@ -1841,7 +1900,14 @@ def train_sac(config: dict):
                         "Saved best L%d model (SR=%.1f%%)",
                         prev_level, best_eval_sr * 100,
                     )
-                # NOT resetting best — new level must beat it
+
+                # FIX: Reset best tracking for new level
+                # so that best model is always from highest level
+                best_eval_sr = 0.0
+                best_state_dict = None
+                best_critic_dict = None
+                best_critic_target_dict = None
+                best_extra = None
 
                 new_level = curriculum_levels[current_level]
                 logger.info(
@@ -1849,15 +1915,16 @@ def train_sac(config: dict):
                     "(rate=%.3f, bc→%.3f, "
                     "actor_warmup_until=%d, "
                     "bc_decay for %d remaining eps, "
-                    "best_to_beat=%.1f%%)",
+                    "best_reset=0.0%%)",
                     current_level,
                     new_level.get("name", ""),
                     ep, rate,
                     trainer.bc_lambda,
                     actor_warmup_until,
                     remaining,
-                    best_eval_sr * 100,
                 )
+                # Flush logs
+                _flush_logs()
 
     # ══════════════════════════════════════════════════
     # Restore best model
@@ -1881,8 +1948,11 @@ def train_sac(config: dict):
             best_extra["episode"],
         )
     else:
+        # No eval on final level — use latest model as-is
         logger.info(
-            "No eval checkpoint — keeping last model"
+            "No best checkpoint on final level L%d — "
+            "keeping last model",
+            current_level,
         )
 
     # ══════════════════════════════════════════════════
@@ -2057,10 +2127,17 @@ def _eval_sac_quick(
                 action_idx, controller.action_space,
             )
 
+            # FIX #7: обновляем внутреннее состояние контроллера
+            # (flight_phase, avoidance_direction, position/distance history)
+            controller.update_only(
+                np.array(sensor_data["position"]),
+                sensor_data, action_idx,
+                "sac", "sac_eval",
+            )
+
             done, termination = controller._check_termination(
                 sensor_data,
             )
-            controller._steps += 1
 
             if done:
                 if termination == "goal_reached":

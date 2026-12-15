@@ -107,10 +107,10 @@ experiment:
       hidden_dim: 256
       lr: 0.001
       patience: 20
-      bc_q_store_fraction: 0.1
+      bc_q_store_fraction: 0.0
       level_weights:
         L0: 1.0
-        L1: 1.5
+        L1: 2.0
         L2: 2.0
 
     # ═══════════════════════════════════════════
@@ -119,10 +119,10 @@ experiment:
     sac_training:
       total_episodes: 500
       promote_threshold: 0.7
-      promote_window: 50
+      promote_window: 100
       bc_lambda_init: 2.0
       bc_lambda_min: 0.1
-      bc_lambda_on_promote: 1.5
+      bc_lambda_on_promote: 2.0
       actor_warmup_episodes: 100
       actor_warmup_per_level: 50
       buffer_capacity: 1000000
@@ -130,18 +130,18 @@ experiment:
       elite_buffer_capacity: 100000
       hidden_dim: 256
       batch_size: 256
-      lr_actor: 0.0003
+      lr_actor: 0.00003
       lr_critic: 0.0003
       lr_alpha: 0.0003
-      gamma: 0.95
+      gamma: 0.99
       use_cql: true
       cql_alpha: 0.5
       eval_every: 100
       eval_episodes: 25
       update_every: 4
-      save_every: 500
+      save_every: 100
       print_every: 50
-      max_steps_per_episode: 6000
+      max_steps_per_episode: 4000
       # curriculum_levels: uses top-level curriculum_levels
 
     # ═══════════════════════════════════════════
@@ -312,15 +312,15 @@ experiment:
       vertical_escape_strength: 0.5
 
       # Rewards
-      reward_goal_reached: 100.0
-      reward_collision: -100.0
-      reward_out_of_bounds: -50.0
-      reward_timeout: -20.0
-      reward_progress: 5.0
-      reward_alignment: 0.3
-      reward_step_penalty: -0.1
+      reward_goal_reached: 50.0
+      reward_collision: -30.0
+      reward_out_of_bounds: -20.0
+      reward_timeout: -10.0
+      reward_progress: 3.0
+      reward_alignment: 0.1
+      reward_step_penalty: -0.01
       reward_hover_bonus: 0.5
-      reward_obstacle_proximity: -2.0
+      reward_obstacle_proximity: -1.0
       reward_avoid_alignment: 0.3
       reward_progress_in_avoid: 0.0
       reward_obstacle_cleared: 5.0

@@ -1722,13 +1722,15 @@ class DroneControllerVel:
         AS = DroneActionSpaceVel
 
         if flight_phase == FlightPhase.GO_TO_GOAL:
-            delta_world = np.array(
-                sensor_data.get("goal_delta_world", [0, 0, 0]),
+            # FIX: use body frame direction (consistent with body-frame actions)
+            goal_dir_body = np.array(
+                sensor_data.get("goal_direction_body", [1, 0, 0]),
                 dtype=float,
             )
-            dist = max(np.linalg.norm(delta_world), 0.01)
-            direction = delta_world / dist
-            dx, dy, dz = direction
+            # For altitude error, use world delta Z (frame-independent)
+            altitude_error = state[13]  # altitude_error = goal_z - drone_z
+
+            dx, dy, dz = goal_dir_body
 
             if abs(dx) > abs(dy):
                 if dx > 0.1:
@@ -1755,10 +1757,11 @@ class DroneControllerVel:
             elif dz < -0.3:
                 bias[AS.IDX_DOWN] += S_alt * abs(dz)
 
-            if dist < 0.5:
+            if distance < 0.5:
                 bias[AS.IDX_HOVER] += S_stab * 3.0
 
         elif flight_phase == FlightPhase.AVOID_OBSTACLE:
+            # Already body frame — no changes needed
             avoid_dir = self._avoidance_direction
             ax, ay, az = avoid_dir
 

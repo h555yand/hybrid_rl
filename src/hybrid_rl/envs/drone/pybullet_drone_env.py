@@ -489,7 +489,29 @@ class PyBulletDroneEnv:
 
     def step_discrete(self, action_idx: int, action_space) -> dict:
         continuous = action_space.to_continuous(action_idx)
+        continuous = self._body_to_world_action(continuous)
         return self._step_action(continuous)
+
+    def _body_to_world_action(self, action: np.ndarray) -> np.ndarray:
+        """Rotate action direction from body frame to world frame.
+
+        Action format: [dir_x, dir_y, dir_z, speed_fraction].
+        Only dir_x, dir_y are rotated by current yaw.
+        dir_z and speed_fraction remain unchanged.
+        """
+        if self._obs is None:
+            return action
+
+        yaw = self._get_rotation().as_euler("xyz")[2]
+        cos_y = np.cos(yaw)
+        sin_y = np.sin(yaw)
+
+        result = action.copy()
+        result[0] = action[0] * cos_y - action[1] * sin_y
+        result[1] = action[0] * sin_y + action[1] * cos_y
+        # result[2] (dir_z) — без изменений
+        # result[3] (speed_fraction) — без изменений
+        return result
 
     def step_continuous(
         self, action_type: int, action_params: np.ndarray
