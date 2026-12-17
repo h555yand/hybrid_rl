@@ -7,11 +7,11 @@ experiment:
     eval_seeds: [44]
 
     do_train: false
-    do_eval: false
+    do_eval: true
     do_heur_eval: false
     do_train_bc: false
-    do_train_sac: true
-    do_eval_sac: true
+    do_train_sac: false
+    do_eval_sac: false
     do_adaptive: false
     do_sleep: false    # enable after adaptive
 
@@ -51,7 +51,8 @@ experiment:
     # ═══════════════════════════════════════════
     training_stages:
       - name: train_L0
-        episodes: 300
+        episodes: 200
+        unfreeze_normalization: true
         epsilon_start: 1.0
         epsilon_min: 0.95
         warmup_episodes: 50
@@ -59,39 +60,40 @@ experiment:
         level: L0
 
       - name: train_L1
-        episodes: 300
+        episodes: 500
+        unfreeze_normalization: true
         epsilon_start: 1.0
         epsilon_min: 0.95
-        warmup_episodes: 50
+        warmup_episodes: 100
         load_mode: auto
         level: L1
 
       - name: train_L2
-        episodes: 300
+        episodes: 500
+        unfreeze_normalization: true
         epsilon_start: 1.0
         epsilon_min: 0.95
-        warmup_episodes: 50
+        warmup_episodes: 100
         load_mode: auto
         level: L2
 
     # ═══════════════════════════════════════════
     # Eval
     # ═══════════════════════════════════════════
-    eval_epsilon: 0.1
-    eval_alpha_multiplier: 0.1
+    eval_epsilon: 0.02
 
     eval_stages:
-      - name: eval_L0
-        episodes: 100
-        level: L0
+      #- name: eval_L0
+      #  episodes: 100
+      #  level: L0
       
       - name: eval_L1
         episodes: 100
         level: L1
 
-      - name: eval_L2
-        episodes: 100
-        level: L2
+      #- name: eval_L2
+      #  episodes: 100
+      #  level: L2
 
     # ═══════════════════════════════════════════
     # BC
@@ -149,6 +151,7 @@ experiment:
     # ═══════════════════════════════════════════
     adaptive_stages:
       - name: consolidate
+        unfreeze_normalization: true
         episodes: 300
         load_mode: null
         collect_sleep_trails: true
@@ -216,7 +219,7 @@ experiment:
       k_neighbors: 7
       insert_threshold: 0.50
       norm_min_std: 0.1
-      norm_warmup_steps: 50000
+      norm_warmup_steps: 100000
 
       # insert update Q
       insert_progress_eps: 0.05        
@@ -229,25 +232,25 @@ experiment:
       tie_confidence_boost: 0.55 
 
       feature_weights_go:
-        0: 2.0
+        0: 2.0 # goal_direction_body
         1: 2.0
         2: 2.0
-        3: 1.5
-        4: 0.3
+        3: 1.5 # distance_to_goal
+        4: 0.3 # velocity_body
         5: 0.3
         6: 0.5
-        7: 0.2
+        7: 0.2 # angular_velocity
         8: 0.2
         9: 0.1
-        10: 1.0
-        11: 0.5
-        12: 2.0
-        13: 1.0
-        14: 0.5
-        15: 1.0
-        16: 1.0
-        17: 0.5
-        18: 0.5
+        10: 1.0 # altitude
+        11: 0.5 # speed
+        12: 2.0 # vel_alignment
+        13: 1.0 # altitude_error
+        14: 0.5 # flight_phase
+        15: 1.0 # path_blocked
+        16: 1.0 # nearest_obs_dist
+        17: 0.5 # nearest_obs_dir_body
+        18: 0.5 # obstacle_rays
         19: 0.3
         20: 0.5
         21: 0.5

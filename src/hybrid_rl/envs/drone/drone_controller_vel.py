@@ -780,7 +780,7 @@ class DroneControllerVel:
         if np.max(np.abs(q_values)) > 1e-8:
             running_stats.update(q_values)
 
-        # Confidence adjustment
+        # Confidence adjustment - NOT used now
         base_confidence = confidence["overall"]
         V = float(np.mean(q_values))
         v_boost_strength = self.config.get("v_boost_strength", 0.15)
@@ -806,6 +806,10 @@ class DroneControllerVel:
             q_confidence = base_confidence
 
         q_scaled = q_values * q_confidence
+        
+        # overwrite to make the same logic like in surface
+        q_confidence = base_confidence
+        q_scaled = q_values
 
         has_q = (
             store.next_id > 0
@@ -830,6 +834,9 @@ class DroneControllerVel:
             combined = h_norm.copy()
             temperature = 0.01
 
+        # overwrite to make the same logic like in surface
+        temperature = 0.05
+
         v = combined / temperature
         v = v - np.max(v)
         exp_v = np.exp(v)
@@ -849,7 +856,7 @@ class DroneControllerVel:
         base_random = 0.05 * eps
         total_random = max(base_random, stuck_random)
 
-        if np.random.random() < total_random:
+        if np.random.random() < total_random and self.is_training:
             action_index = np.random.randint(self.num_actions)
         else:
             action_index = int(

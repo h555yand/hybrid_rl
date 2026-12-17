@@ -210,7 +210,7 @@ DEFAULT_DRONE_CONFIG_VEL = {
     "warmup_episodes": 100,
     "mode": "train",
     "eval_epsilon": 0.02,
-    "eval_alpha_multiplier": 0.1,
+    "eval_alpha_multiplier": 1e-10,
 
     "success_backup_enabled": True,
     "success_backup_steps": 3000,

@@ -149,8 +149,8 @@ class HNSWStateStore:
         self._state_buffer: deque = deque(
             maxlen=max(self.norm_warmup_steps, 5000)
         )
-        self._norm_update_interval: int = 50
-        self._norm_min_samples: int = 50
+        self._norm_update_interval: int = max(self.norm_warmup_steps * 0.01, 1)
+        self._norm_min_samples: int = self._norm_update_interval
 
         # Feature weights
         self._feature_weights = np.ones(self.state_dim)

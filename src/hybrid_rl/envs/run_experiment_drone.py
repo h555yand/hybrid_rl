@@ -487,6 +487,25 @@ def run_training_stage(
         if Path(demo_path).exists():
             controller.load_demonstrations(demo_path)
 
+    # ══════════════════════════════════════════════════
+    # Normalization: unfreeze for stage
+    # ══════════════════════════════════════════════════
+    if stage.get("unfreeze_normalization", True):
+        for store in [
+            controller.q_store_go,
+            controller.q_store_avoid,
+        ]:
+            store._norm_frozen = False
+            store._freeze_done = False
+            store._state_buffer.clear()
+            logger.info(
+                "Unfroze normalization for %s "
+                "(buffer=%d, warmup=%d)",
+                store.name,
+                len(store._state_buffer),
+                store.norm_warmup_steps,
+            )
+
     # Environment
     env = PyBulletDroneEnv(
         render=config.get("render", False),
@@ -788,6 +807,7 @@ def evaluate(config: dict, collect_bc: bool = False):
         config, eval_stages[0] if eval_stages else {},
     )
     ctrl_cfg["mode"] = "eval"
+    ctrl_cfg["eval_epsilon"] = config.get("eval_epsilon", 0.02)
 
     controller = DroneControllerVel.load(
         str(checkpoint_dir), agent_id="drone_0",
@@ -2575,6 +2595,7 @@ def run_adaptive_stage(
         ]:
             store._norm_frozen = False
             store._freeze_done = False
+            store._state_buffer.clear()
             logger.info(
                 "Unfroze normalization for %s "
                 "(buffer=%d, warmup=%d)",
