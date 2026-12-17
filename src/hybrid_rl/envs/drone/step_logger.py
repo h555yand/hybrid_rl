@@ -81,7 +81,7 @@ class StepLogger:
             "epsilon", "has_q_data",
             "stuck", "stuck_random",
             "reward", "cum_reward",
-            "reason",
+            "reason", "qrop", "ptop", "store"
         ])
 
         dist = np.linalg.norm(
@@ -165,6 +165,9 @@ class StepLogger:
         has_q_data = explanation.get("has_q_data", False)
         stuck = explanation.get("stuck", False)
         stuck_random = explanation.get("stuck_random", 0.0)
+        qtop = explanation.get("qtop", "")
+        ptop = explanation.get("ptop", "")
+        store = explanation.get("store", "")
 
         show = (
             self._step % self.console_every == 0
@@ -197,6 +200,9 @@ class StepLogger:
                 int(stuck), f"{stuck_random:.3f}",
                 f"{reward:.3f}", f"{cum_reward:.2f}",
                 reason,
+                qtop,
+                ptop,
+                store
             ])
             if self._step % 100 == 0:
                 self._csv_file.flush()

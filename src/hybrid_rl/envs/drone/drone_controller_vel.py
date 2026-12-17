@@ -470,132 +470,6 @@ class DroneControllerVel:
 
         return action_index, explanation
 
-    def step_old(
-        self, sensor_data: Dict[str, Any]
-    ) -> Tuple[Optional[int], Optional[Dict]]:
-        if self._current_goal is None:
-            return None, None
-
-        self._steps += 1
-        self._total_steps += 1
-
-        prev_phase = self._flight_phase
-        self._update_flight_phase(sensor_data)
-
-        if self._flight_phase != prev_phase and self._step_logger:
-            self._step_logger.log_phase_change(
-                prev_phase, self._flight_phase,
-                sensor_data.get("nearest_obstacle_dist", 3.0),
-            )
-
-        self._avoidance_direction = self._compute_avoidance_direction(
-            sensor_data
-        )
-
-        state = self._compute_state(sensor_data)
-        done, termination = self._check_termination(sensor_data)
-
-        self._update_stuck_counter()
-
-        # Choose action BEFORE Q-update (for Expected SARSA)
-        action_index = None
-        explanation = None
-        if not done:
-            action_index, explanation = self._choose_action(
-                state, sensor_data
-            )
-
-        # Learn from previous step
-        reward = 0.0
-        if self._prev_state is not None:
-            reward = self._compute_reward(
-                state, self._prev_state,
-                self._last_action, sensor_data,
-                self._prev_sensor, termination,
-            )
-            self._episode_reward += reward
-            self._episode_transitions.append({
-                "state": self._prev_state.copy(),
-                "action": int(self._last_action),
-                "reward": float(reward),
-            })
-
-            if self.is_training:
-                if done:
-                    td_target = reward
-                else:
-                    # Weighted Expected SARSA
-                    next_store = self._select_store(state)
-                    next_q = next_store.get_q_values(state)
-                    action_probs = explanation["action_probs"]
-
-                    max_next_q = float(np.max(next_q))
-                    expected_next_q = float(
-                        np.sum(action_probs * next_q)
-                    )
-
-                    beta = self.config.get("td_max_weight", 0.5)
-                    blended_next_q = (
-                        beta * max_next_q
-                        + (1 - beta) * expected_next_q
-                    )
-                    td_target = (
-                        reward + self.gamma * blended_next_q
-                    )
-
-                prev_store = self._select_store(self._prev_state)
-                prev_store.update_q_value(
-                    self._prev_state, self._last_action,
-                    td_target, self._get_learning_rate(),
-                )
-
-        # Handle termination
-        if done:
-            if self._prev_state is None:
-                reward = self._compute_terminal_reward(termination)
-                self._episode_reward += reward
-
-            if termination == "goal_reached" and self.is_training:
-                self._apply_success_backup()
-
-            if self._step_logger:
-                self._step_logger.log_terminal(
-                    step=self._steps,
-                    termination=termination,
-                    sensor_data=sensor_data,
-                    state=state,
-                    flight_phase=self._flight_phase,
-                    reward=reward,
-                    cum_reward=self._episode_reward,
-                )
-
-            self._on_episode_done(termination)
-            return None, None
-
-        # Log and return
-        reason = ""
-        if self._step_logger and self._stuck_steps > 0:
-            reason = f"STUCK({self._stuck_steps}steps)"
-
-        if self._step_logger:
-            self._step_logger.log_step(
-                sensor_data=sensor_data,
-                state=state,
-                action_idx=action_index,
-                explanation=explanation,
-                avoidance_dir=self._avoidance_direction,
-                flight_phase=self._flight_phase,
-                reward=reward,
-                cum_reward=self._episode_reward,
-                reason=reason,
-            )
-
-        self._prev_state = state
-        self._prev_sensor = sensor_data
-        self._last_action = action_index
-
-        return action_index, explanation
-
     def update_only(
         self,
         pose_after: np.ndarray,
@@ -828,9 +702,7 @@ class DroneControllerVel:
             combined = h_norm.copy()
             temperature = 0.02
 
-        if self._total_episodes <= self.config.get(
-            "warmup_episodes", 30
-        ):
+        if self._total_episodes <= self.config.get("warmup_episodes", 30) and self.is_training:
             combined = h_norm.copy()
             temperature = 0.01
 
@@ -884,6 +756,23 @@ class DroneControllerVel:
         store_name = (
             "avoid" if state[14] > 0.5 else "go"
         )
+
+        if q_values is not None:
+            _q = q_values[:8] if len(q_values) >= 8 else q_values
+            if len(_q) > 0:
+                top3_idx = np.argsort(_q)[-3:][::-1]
+                qtop = "|".join(f"a{i}={_q[i]:.2f}" for i in top3_idx)
+            else:
+                qtop = ""
+
+        if probs is not None:
+            _p = probs[:8] if len(probs) >= 8 else probs
+            if len(_p) > 0:
+                top3_idx = np.argsort(_p)[-3:][::-1]
+                ptop = "|".join(f"a{i}={_p[i]:.2f}" for i in top3_idx)
+            else:
+                ptop = ""
+
         explanation = {
             "action": self.action_space.get_info(action_index).name,
             "q_best": self.action_space.get_info(q_best_idx).name,
@@ -912,6 +801,8 @@ class DroneControllerVel:
             ) if running_stats.is_warmed_up else 0.0,
             "store": store_name,
             "action_probs": probs,
+            "qtop": qtop,
+            "ptop": ptop,
         }
 
         return action_index, explanation
@@ -933,18 +824,15 @@ class DroneControllerVel:
             self._get_learning_rate()
             * cfg.get("success_backup_alpha_multiplier", 2.0)
         )
+        q_cap = float(self.config.get("bootstrap_q_cap", 5.0) or 5.0)
         g_return = 0.0
         for depth, tr in enumerate(reversed(tail)):
             g_return = tr["reward"] + self.gamma * g_return
-            lr = base_alpha * (
-                cfg.get("success_backup_lambda", 0.95) ** depth
-            )
+            g_return_capped = max(min(g_return, q_cap * 2), -q_cap * 2)  # cap returns
+            lr = base_alpha * (cfg.get("success_backup_lambda", 0.95) ** depth)
             store = self._select_store(tr["state"])
-            store.update_q_value(
-                tr["state"], tr["action"],
-                g_return, lr, count_visit=False,
-            )
-
+            store.update_q_value(tr["state"], tr["action"], g_return_capped, lr, count_visit=False)
+            
     def _apply_collision_backup(self):
         if not self._episode_transitions:
             return
@@ -958,17 +846,14 @@ class DroneControllerVel:
             self._get_learning_rate()
             * cfg.get("collision_backup_alpha_multiplier", 1.5)
         )
+        q_cap = float(self.config.get("bootstrap_q_cap", 5.0) or 5.0)
         g_return = 0.0
         for depth, tr in enumerate(reversed(tail)):
             g_return = tr["reward"] + self.gamma * g_return
-            lr = base_alpha * (
-                cfg.get("collision_backup_lambda", 0.95) ** depth
-            )
+            g_return_capped = max(min(g_return, q_cap * 2), -q_cap * 2)
+            lr = base_alpha * (cfg.get("collision_backup_lambda", 0.95) ** depth)
             store = self._select_store(tr["state"])
-            store.update_q_value(
-                tr["state"], tr["action"],
-                g_return, lr, count_visit=False,
-            )
+            store.update_q_value(tr["state"], tr["action"], g_return_capped, lr, count_visit=False)
 
     # ══════════════════════════════════════════════════
     # HER — use _select_store
@@ -1083,10 +968,6 @@ class DroneControllerVel:
         )
         if termination == "goal_reached":
             self._total_goals_reached += 1
-
-        # Collision backup
-        if termination == "collision" and self.is_training:
-            self._apply_collision_backup()
 
         # HER
         if (
@@ -1656,7 +1537,20 @@ class DroneControllerVel:
                 reward += obstacle_progress * cfg.get(
                     "reward_obstacle_progress", 3.0
                 )
-
+            
+            # Tangent progress: reward for moving perpendicular to obstacle
+            # (sliding along obstacle rather than just backing away)
+            if speed > 0.05 and nearest_obs_dist < self._avoid_enter_dist:
+                obs_dx, obs_dy = state[17], state[18]
+                obs_norm_2d = np.sqrt(obs_dx**2 + obs_dy**2)
+                if obs_norm_2d > 1e-6:
+                    # 2D tangent to obstacle direction
+                    tangent_x = -obs_dy / obs_norm_2d
+                    tangent_y = obs_dx / obs_norm_2d
+                    vel_dx, vel_dy = state[4], state[5]
+                    tangent_speed = abs(vel_dx * tangent_x + vel_dy * tangent_y)
+                    reward += tangent_speed * cfg.get("reward_tangent_progress", 0.3)
+            
             # Bonus for clearing obstacle
             prev_phase = int(prev_state[14])
             if prev_phase == FlightPhase.AVOID_OBSTACLE:

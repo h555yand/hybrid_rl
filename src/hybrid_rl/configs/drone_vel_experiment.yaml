@@ -6,7 +6,7 @@ experiment:
     adapt_seed: 242
     eval_seeds: [44]
 
-    do_train: false
+    do_train: true
     do_eval: true
     do_heur_eval: false
     do_train_bc: false
@@ -60,7 +60,7 @@ experiment:
         level: L0
 
       - name: train_L1
-        episodes: 500
+        episodes: 400
         unfreeze_normalization: true
         epsilon_start: 1.0
         epsilon_min: 0.95
@@ -68,14 +68,14 @@ experiment:
         load_mode: auto
         level: L1
 
-      - name: train_L2
-        episodes: 500
-        unfreeze_normalization: true
-        epsilon_start: 1.0
-        epsilon_min: 0.95
-        warmup_episodes: 100
-        load_mode: auto
-        level: L2
+      #- name: train_L2
+      #  episodes: 300
+      #  unfreeze_normalization: true
+      #  epsilon_start: 1.0
+      #  epsilon_min: 0.95
+      #  warmup_episodes: 100
+      #  load_mode: auto
+      #  level: L2
 
     # ═══════════════════════════════════════════
     # Eval
@@ -83,12 +83,12 @@ experiment:
     eval_epsilon: 0.02
 
     eval_stages:
-      #- name: eval_L0
-      #  episodes: 100
-      #  level: L0
+      - name: eval_L0
+        episodes: 50
+        level: L0
       
       - name: eval_L1
-        episodes: 100
+        episodes: 50
         level: L1
 
       #- name: eval_L2
@@ -225,71 +225,71 @@ experiment:
       insert_progress_eps: 0.05        
       bootstrap_progress_eps: 0.0     
       bootstrap_proximity_p0: 0.3
-      bootstrap_q_cap: 10.0
+      bootstrap_q_cap: 5.0
       td_error_clip: 10.0          
       tie_q2_z_threshold: 0.0      
       tie_t2s_threshold: 0.25      
       tie_confidence_boost: 0.55 
 
       feature_weights_go:
-        0: 2.0 # goal_direction_body
+        0: 2.0  # goal_direction_body
         1: 2.0
         2: 2.0
-        3: 1.5 # distance_to_goal
-        4: 0.3 # velocity_body
+        3: 0.5  # distance_to_goal
+        4: 0.3  # velocity_body
         5: 0.3
         6: 0.5
-        7: 0.2 # angular_velocity
+        7: 0.2  # angular_velocity
         8: 0.2
         9: 0.1
-        10: 1.0 # altitude
-        11: 0.5 # speed
-        12: 2.0 # vel_alignment
-        13: 1.0 # altitude_error
-        14: 0.5 # flight_phase
-        15: 1.0 # path_blocked
-        16: 1.0 # nearest_obs_dist
-        17: 0.5 # nearest_obs_dir_body
-        18: 0.5 # obstacle_rays
-        19: 0.3
-        20: 0.5
-        21: 0.5
-        22: 0.5
-        23: 0.5
-        24: 0.5
-        25: 0.5
-        26: 0.5
-        27: 0.5
+        10: 1.0   # altitude
+        11: 0.5   # speed
+        12: 2.0   # vel_alignment
+        13: 1.0   # altitude_error
+        14: 0.0   # flight_phase
+        15: 0.0   # path_blocked
+        16: 0.5   # nearest_obs_dist
+        17: 0.5   # nearest_obs_dir_body
+        18: 0.5   
+        19: 0.5
+        20: 0.0   # obstacle_rays
+        21: 0.0
+        22: 0.0
+        23: 0.0
+        24: 0.0
+        25: 0.0
+        26: 0.0
+        27: 0.0
 
       feature_weights_avoid:
-        0: 0.3
-        1: 0.3
-        2: 0.3
-        3: 0.3
-        4: 0.3
+        0: 0.5  # goal_direction_body
+        1: 0.5
+        2: 0.5
+        3: 0.3  # distance_to_goal
+        4: 0.3  # velocity_body
         5: 0.3
         6: 0.5
-        7: 0.2
+        7: 0.2  # angular_velocity
         8: 0.2
         9: 0.1
-        10: 0.5
-        11: 0.5
-        12: 1.0
-        13: 0.3
-        14: 0.5
-        15: 1.0
-        16: 4.0
-        17: 3.0
-        18: 3.0
-        19: 1.0
-        20: 3.0
-        21: 2.5
-        22: 3.0
-        23: 2.5
-        24: 2.0
-        25: 2.5
-        26: 3.0
-        27: 2.5
+        10: 0.5 # altitude
+        11: 0.5 # speed
+        12: 0.5 # vel_alignment
+        13: 0.3 # altitude_error
+        14: 0.0 # flight_phase
+        15: 0.0 # path_blocked
+        16: 2.0 # nearest_obs_dist
+        17: 2.0 # nearest_obs_dir_body
+        18: 2.0 
+        19: 2.0
+        20: 0.0 # obstacle_rays
+        21: 0.0
+        22: 0.0
+        23: 0.0
+        24: 0.0
+        25: 0.0
+        26: 0.0
+        27: 0.0
 
       # Heuristic
       heuristic_approach_strength: 10.0
@@ -326,12 +326,13 @@ experiment:
       reward_obstacle_proximity: -1.0
       reward_avoid_alignment: 0.3
       reward_progress_in_avoid: 0.0
-      reward_obstacle_cleared: 5.0
-      reward_obstacle_progress: 0.5
+      reward_obstacle_cleared: 8.0
+      reward_obstacle_progress: 0.1
       reward_altitude_penalty: -1.0
       reward_oscillation_penalty: -0.3
       reward_stuck_penalty: -0.5
       oscillation_threshold: 5
+      reward_tangent_progress: 0.3
 
       # Stuck detection
       stuck_window: 200

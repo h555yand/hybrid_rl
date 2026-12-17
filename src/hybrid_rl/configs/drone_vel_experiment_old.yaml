@@ -1,20 +1,163 @@
 experiment:
   config:
     seed: 42
-    # Per-phase seeds (derived from base, but explicit for clarity)
-    train_seed: 42              # Q-store training
-    sac_seed: 142               # SAC training
-    adapt_seed: 242             # Adaptive
-    eval_seeds: [44]            # Evaluation (shared across all evals)
+    train_seed: 42
+    sac_seed: 142
+    adapt_seed: 242
+    eval_seeds: [44]
 
     do_train: false
-    do_eval: false
+    do_eval: true
     do_heur_eval: false
     do_train_bc: false
-    do_train_sac: true
+    do_train_sac: false
     do_eval_sac: false
     do_adaptive: false
     do_sleep: false    # enable after adaptive
+
+    # ═══════════════════════════════════════════
+    # Curriculum levels (единый источник)
+    # ═══════════════════════════════════════════
+    curriculum_levels:
+      - name: L0
+        min_dist: 2.0
+        max_dist: 5.0
+        min_altitude: 0.5
+        max_altitude: 3.0
+        obstacles: false
+        num_obstacles: 0
+        trap_ratio: 0.0
+
+      - name: L1
+        min_dist: 4.0
+        max_dist: 8.0
+        min_altitude: 0.3
+        max_altitude: 4.0
+        obstacles: true
+        num_obstacles: 3
+        trap_ratio: 0.1
+
+      - name: L2
+        min_dist: 6.0
+        max_dist: 10.0
+        min_altitude: 0.3
+        max_altitude: 5.0
+        obstacles: true
+        num_obstacles: 5
+        trap_ratio: 0.2
+
+    # ═══════════════════════════════════════════
+    # Q-store training
+    # ═══════════════════════════════════════════
+    training_stages:
+      - name: train_L0
+        episodes: 200
+        unfreeze_normalization: true
+        epsilon_start: 1.0
+        epsilon_min: 0.95
+        warmup_episodes: 50
+        load_mode: null
+        level: L0
+
+      - name: train_L1
+        episodes: 500
+        unfreeze_normalization: true
+        epsilon_start: 1.0
+        epsilon_min: 0.95
+        warmup_episodes: 100
+        load_mode: auto
+        level: L1
+
+      - name: train_L2
+        episodes: 500
+        unfreeze_normalization: true
+        epsilon_start: 1.0
+        epsilon_min: 0.95
+        warmup_episodes: 100
+        load_mode: auto
+        level: L2
+
+    # ═══════════════════════════════════════════
+    # Eval
+    # ═══════════════════════════════════════════
+    eval_epsilon: 0.02
+
+    eval_stages:
+      #- name: eval_L0
+      #  episodes: 100
+      #  level: L0
+      
+      - name: eval_L1
+        episodes: 100
+        level: L1
+
+      #- name: eval_L2
+      #  episodes: 100
+      #  level: L2
+
+    # ═══════════════════════════════════════════
+    # BC
+    # ═══════════════════════════════════════════
+    bc_collection:
+      collect_bc: true
+      min_success_steps: 10
+      max_success_steps: 3000
+
+    bc_training:
+      num_epochs: 200
+      batch_size: 256
+      hidden_dim: 256
+      lr: 0.001
+      patience: 20
+      bc_q_store_fraction: 0.0
+      level_weights:
+        L0: 1.0
+        L1: 2.0
+        L2: 2.0
+
+    # ═══════════════════════════════════════════
+    # SAC
+    # ═══════════════════════════════════════════
+    sac_training:
+      total_episodes: 500
+      promote_threshold: 0.7
+      promote_window: 100
+      bc_lambda_init: 2.0
+      bc_lambda_min: 0.1
+      bc_lambda_on_promote: 2.0
+      actor_warmup_episodes: 100
+      actor_warmup_per_level: 50
+      buffer_capacity: 1000000
+      bc_buffer_capacity: 50000
+      elite_buffer_capacity: 100000
+      hidden_dim: 256
+      batch_size: 256
+      lr_actor: 0.00003
+      lr_critic: 0.0003
+      lr_alpha: 0.0003
+      gamma: 0.99
+      use_cql: true
+      cql_alpha: 0.5
+      eval_every: 100
+      eval_episodes: 25
+      update_every: 4
+      save_every: 100
+      print_every: 50
+      max_steps_per_episode: 4000
+      # curriculum_levels: uses top-level curriculum_levels
+
+    # ═══════════════════════════════════════════
+    # Adaptive
+    # ═══════════════════════════════════════════
+    adaptive_stages:
+      - name: consolidate
+        unfreeze_normalization: true
+        episodes: 300
+        load_mode: null
+        collect_sleep_trails: true
+        promote_threshold: 0.7
+        promote_window: 50
+        # curriculum_levels: uses top-level
 
     sleep_config:
       # Trigger conditions
@@ -41,74 +184,6 @@ experiment:
       fine_tune_bc_lambda: 1.0
       fine_tune_bc_lambda_min: 0.3
       fine_tune_log_every: 500
-
-    # Adaptive stages — enable trail collection
-    adaptive_stages:
-      - name: consolidate
-        collect_sleep_trails: true    # ← NEW
-
-
-    # BC collection (used in do_eval and do_heur_eval)
-    bc_collection:
-      collect_bc: true
-      min_success_steps: 10
-      max_success_steps: 3000
-
-    # BC training
-    bc_training:
-      num_epochs: 200
-      batch_size: 256
-      hidden_dim: 256
-      lr: 0.001
-      patience: 20
-      bc_q_store_fraction: 0.3
-
-    # SAC training (online with BC warm-start)
-    sac_training:
-      bc_lambda_init: 2.0
-      bc_lambda_min: 0.1
-      actor_warmup_episodes: 100
-      buffer_capacity: 1000000
-      bc_buffer_capacity: 50000
-      elite_buffer_capacity: 100000
-      gamma: 0.95
-      eval_every: 100
-      eval_episodes: 25
-      update_every: 4
-      use_cql: true
-      cql_alpha: 0.5
-      max_steps_per_episode: 4000
-
-      stages:
-        - name: easy
-          episodes: 200
-          min_dist: 1.0
-          max_dist: 3.0
-          min_altitude: 0.5
-          max_altitude: 2.0
-          obstacles: false
-          num_obstacles: 0
-          trap_ratio: 0.0
-
-        - name: medium_obs
-          episodes: 200
-          min_dist: 4.0
-          max_dist: 8.0
-          min_altitude: 0.3
-          max_altitude: 4.0
-          obstacles: true
-          num_obstacles: 3
-          trap_ratio: 0.1
-
-        - name: far_dense
-          episodes: 200
-          min_dist: 6.0
-          max_dist: 10.0
-          min_altitude: 0.3
-          max_altitude: 5.0
-          obstacles: true
-          num_obstacles: 5
-          trap_ratio: 0.2
 
     # ═══════════════════════════════════════════
     # Environment
@@ -144,7 +219,7 @@ experiment:
       k_neighbors: 7
       insert_threshold: 0.50
       norm_min_std: 0.1
-      norm_warmup_steps: 50000
+      norm_warmup_steps: 100000
 
       # insert update Q
       insert_progress_eps: 0.05        
@@ -157,25 +232,25 @@ experiment:
       tie_confidence_boost: 0.55 
 
       feature_weights_go:
-        0: 2.0
+        0: 2.0  # goal_direction_body
         1: 2.0
         2: 2.0
-        3: 1.5
-        4: 0.3
+        3: 1.5  # distance_to_goal
+        4: 0.3  # velocity_body
         5: 0.3
         6: 0.5
-        7: 0.2
+        7: 0.2  # angular_velocity
         8: 0.2
         9: 0.1
-        10: 1.0
-        11: 0.5
-        12: 2.0
-        13: 1.0
-        14: 0.5
-        15: 1.0
-        16: 1.0
-        17: 0.5
-        18: 0.5
+        10: 1.0   # altitude
+        11: 0.5   # speed
+        12: 2.0   # vel_alignment
+        13: 1.0   # altitude_error
+        14: 0.5   # flight_phase
+        15: 1.0   # path_blocked
+        16: 1.0   # nearest_obs_dist
+        17: 0.5   # nearest_obs_dir_body
+        18: 0.5   # obstacle_rays
         19: 0.3
         20: 0.5
         21: 0.5
@@ -187,25 +262,25 @@ experiment:
         27: 0.5
 
       feature_weights_avoid:
-        0: 0.3
+        0: 0.3  # goal_direction_body
         1: 0.3
         2: 0.3
-        3: 0.3
-        4: 0.3
+        3: 0.3  # distance_to_goal
+        4: 0.3  # velocity_body
         5: 0.3
         6: 0.5
-        7: 0.2
+        7: 0.2  # angular_velocity
         8: 0.2
         9: 0.1
-        10: 0.5
-        11: 0.5
-        12: 1.0
-        13: 0.3
-        14: 0.5
-        15: 1.0
-        16: 4.0
-        17: 3.0
-        18: 3.0
+        10: 0.5 # altitude
+        11: 0.5 # speed
+        12: 1.0 # vel_alignment
+        13: 0.3 # altitude_error
+        14: 0.5 # flight_phase
+        15: 1.0 # path_blocked
+        16: 4.0 # nearest_obs_dist
+        17: 3.0 # nearest_obs_dir_body
+        18: 3.0 # obstacle_rays
         19: 1.0
         20: 3.0
         21: 2.5
@@ -240,15 +315,15 @@ experiment:
       vertical_escape_strength: 0.5
 
       # Rewards
-      reward_goal_reached: 100.0
-      reward_collision: -100.0
-      reward_out_of_bounds: -50.0
-      reward_timeout: -20.0
-      reward_progress: 5.0
-      reward_alignment: 0.3
-      reward_step_penalty: -0.1
+      reward_goal_reached: 50.0
+      reward_collision: -30.0
+      reward_out_of_bounds: -20.0
+      reward_timeout: -10.0
+      reward_progress: 3.0
+      reward_alignment: 0.1
+      reward_step_penalty: -0.01
       reward_hover_bonus: 0.5
-      reward_obstacle_proximity: -2.0
+      reward_obstacle_proximity: -1.0
       reward_avoid_alignment: 0.3
       reward_progress_in_avoid: 0.0
       reward_obstacle_cleared: 5.0
@@ -282,10 +357,6 @@ experiment:
       her_alpha: 0.3
       her_goal_reward: 0.5
 
-      # Eval
-      eval_epsilon: 0.1
-      eval_alpha_multiplier: 0.1
-
     # ═══════════════════════════════════════════
     # Demonstrations
     # ═══════════════════════════════════════════
@@ -297,264 +368,15 @@ experiment:
       repeats: 5
 
     # ═══════════════════════════════════════════
-    # Training stages
-    # Each stage = fixed environment + learning params
-    # Stages run sequentially, Q-store carries over
-    # ═══════════════════════════════════════════
-    training_stages:
-      # ── Phase 1: Learn to fly ──
-      #- name: short_no_obs
-      #  episodes: 100
-      #  epsilon_start: 1.0
-      #  epsilon_min: 0.15
-      #  warmup_episodes: 50
-      #  load_mode: null
-      #  # Goal generation
-      #  min_dist: 2.0
-      #  max_dist: 4.0
-      #  min_altitude: 1.0
-      #  max_altitude: 3.0
-      #  # Obstacles
-      #  obstacles: false
-      #  num_obstacles: 0
-      #  trap_ratio: 0.0
-
-      #- name: medium_no_obs
-      #  episodes: 300
-      #  epsilon_start: 0.5
-      #  epsilon_min: 0.10
-      #  warmup_episodes: 30
-      #  load_mode: auto
-      #  min_dist: 4.0
-      #  max_dist: 6.0
-      #  min_altitude: 0.3
-      #  max_altitude: 4.0
-      #  obstacles: false
-      #  num_obstacles: 0
-      #  trap_ratio: 0.0
-
-      # ── Phase 2: Learn obstacles ──
-      #- name: short_with_obs
-      #  episodes: 300
-      #  epsilon_start: 1.0
-      #  epsilon_min: 0.10
-      #  warmup_episodes: 50
-      #  load_mode: null
-      #  min_dist: 2.0
-      #  max_dist: 4.0
-      #  min_altitude: 0.3
-      #  max_altitude: 3.0
-      #  obstacles: true
-      #  num_obstacles: 3
-      #  trap_ratio: 0.10
-
-      - name: medium_with_obs
-        episodes: 300
-        epsilon_start: 1.0
-        epsilon_min: 0.95
-        warmup_episodes: 50
-        load_mode: null
-        min_dist: 4.0
-        max_dist: 8.0
-        min_altitude: 0.3
-        max_altitude: 4.0
-        obstacles: true
-        num_obstacles: 3
-        trap_ratio: 0.1
-
-      # ── Phase 3: Hard scenarios ──
-      - name: far_dense_obs
-        episodes: 300
-        epsilon_start: 1.0
-        epsilon_min: 0.95
-        warmup_episodes: 50
-        load_mode: auto
-        min_dist: 6.0
-        max_dist: 10.0
-        min_altitude: 0.3
-        max_altitude: 5.0
-        obstacles: true
-        num_obstacles: 5
-        trap_ratio: 0.2
-
-      # ── Phase 4: Hardening with traps ──
-      - name: hardening_traps
-        episodes: 300
-        epsilon_start: 0.95
-        epsilon_min: 0.1
-        warmup_episodes: 0
-        load_mode: auto
-        min_dist: 3.0
-        max_dist: 8.0
-        min_altitude: 0.3
-        max_altitude: 4.0
-        obstacles: true
-        num_obstacles: 5
-        trap_ratio: 0.20
-
-    # ═══════════════════════════════════════════
-    # Evaluation
-    # ═══════════════════════════════════════════
-    eval_stages:
-      #- name: eval_short_no_obs
-      #  episodes: 100
-      #  min_dist: 2.0
-      #  max_dist: 4.0
-      #  min_altitude: 0.3
-      #  max_altitude: 3.0
-      #  obstacles: false
-      #  num_obstacles: 0
-      #  trap_ratio: 0.0
-
-      - name: eval_medium_with_obs
-        episodes: 100
-        min_dist: 4.0
-        max_dist: 8.0
-        min_altitude: 0.3
-        max_altitude: 4.0
-        obstacles: true
-        num_obstacles: 3
-        trap_ratio: 0.1
-
-      - name: eval_far_dense
-        episodes: 100
-        min_dist: 6.0
-        max_dist: 10.0
-        min_altitude: 0.3
-        max_altitude: 5.0
-        obstacles: true
-        num_obstacles: 5
-        trap_ratio: 0.2
-
-      #- name: eval_traps_only
-      #  episodes: 100
-      #  min_dist: 3.0
-      #  max_dist: 8.0
-      #  min_altitude: 0.3
-      #  max_altitude: 4.0
-      #  obstacles: true
-      #  num_obstacles: 5
-      #  trap_ratio: 1.0
-
-    adaptive_stages:
-      # ── Stage 1: Consolidation ──
-      # Same difficulty as end of training.
-      # Goal: verify Q-store works, fill gaps,
-      # let arbitrator calibrate track records.
-      - name: consolidate
-        unfreeze_normalization: true
-        collect_sleep_trails: true    # ← NEW
-        episodes: 200
-        load_mode: null            # load from training checkpoint
-        # load_from: checkpoints/drone_vel/final  # explicit (optional)
-
-        # Promotion settings
-        promote_threshold: 0.7
-        promote_window: 50
-
-        # Curriculum levels (arbitrator promotes through these)
-        curriculum_levels:
-          # Level 0: medium, few obstacles (same as training end)
-          - name: medium_obs
-            min_dist: 4.0
-            max_dist: 8.0
-            min_altitude: 0.3
-            max_altitude: 4.0
-            obstacles: true
-            num_obstacles: 3
-            trap_ratio: 0.1
-
-          # Level 1: far, more obstacles
-          - name: far_obs
-            min_dist: 6.0
-            max_dist: 10.0
-            min_altitude: 0.3
-            max_altitude: 5.0
-            obstacles: true
-            num_obstacles: 5
-            trap_ratio: 0.15
-
-        # Fallback (used if curriculum_levels missing)
-        min_dist: 4.0
-        max_dist: 8.0
-        min_altitude: 0.3
-        max_altitude: 4.0
-        obstacles: true
-        num_obstacles: 3
-        trap_ratio: 0.1
-
-      - name: harder_with_sac
-        episodes: 500
-        load_mode: auto
-        promote_threshold: 0.65
-        promote_window: 50
-
-        curriculum_levels:
-          - name: far_dense
-            min_dist: 6.0
-            max_dist: 10.0
-            min_altitude: 0.3
-            max_altitude: 5.0
-            obstacles: true
-            num_obstacles: 5
-            trap_ratio: 0.2
-          - name: very_far_dense
-            min_dist: 8.0
-            max_dist: 12.0
-            min_altitude: 0.3
-            max_altitude: 6.0
-            obstacles: true
-            num_obstacles: 7
-            trap_ratio: 0.25
-
-        min_dist: 6.0
-        max_dist: 10.0
-        min_altitude: 0.3
-        max_altitude: 5.0
-        obstacles: true
-        num_obstacles: 5
-        trap_ratio: 0.2
-
-      - name: trap_hardening_sac
-        episodes: 300
-        load_mode: auto
-        promote_threshold: 0.6
-        promote_window: 50
-
-        curriculum_levels:
-          - name: traps_medium
-            min_dist: 3.0
-            max_dist: 8.0
-            min_altitude: 0.3
-            max_altitude: 4.0
-            obstacles: true
-            num_obstacles: 5
-            trap_ratio: 0.4
-          - name: traps_hard
-            min_dist: 4.0
-            max_dist: 10.0
-            min_altitude: 0.3
-            max_altitude: 5.0
-            obstacles: true
-            num_obstacles: 7
-            trap_ratio: 0.5
-
-        min_dist: 3.0
-        max_dist: 8.0
-        min_altitude: 0.3
-        max_altitude: 4.0
-        obstacles: true
-        num_obstacles: 5
-        trap_ratio: 0.4
-
-
-    # ═══════════════════════════════════════════
     # Logging
     # ═══════════════════════════════════════════
     logging:
       run_name: drone-vel-baseline
       output_dir: results/drone_vel
       checkpoint_dir: checkpoints/drone_vel
+      adaptive_checkpoint_dir: checkpoints/drone_vel_adaptive
+      adaptive_output_dir: results/drone_vel_adaptive
       save_every: 100
-      log_every: 50
+      adaptive_snapshot_every: 50
       debug: true
+      log_every: 50
