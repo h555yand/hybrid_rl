@@ -6,12 +6,12 @@ experiment:
     adapt_seed: 242
     eval_seeds: [44]
 
-    do_train: true
-    do_eval: true
+    do_train: false
+    do_eval: false
     do_heur_eval: false
     do_train_bc: false
-    do_train_sac: false
-    do_eval_sac: false
+    do_train_sac: true
+    do_eval_sac: true
     do_adaptive: false
     do_sleep: false    # enable after adaptive
 
@@ -68,14 +68,14 @@ experiment:
         load_mode: auto
         level: L1
 
-      #- name: train_L2
-      #  episodes: 300
-      #  unfreeze_normalization: true
-      #  epsilon_start: 1.0
-      #  epsilon_min: 0.95
-      #  warmup_episodes: 100
-      #  load_mode: auto
-      #  level: L2
+      - name: train_L2
+        episodes: 400
+        unfreeze_normalization: true
+        epsilon_start: 1.0
+        epsilon_min: 0.95
+        warmup_episodes: 100
+        load_mode: auto
+        level: L2
 
     # ═══════════════════════════════════════════
     # Eval
@@ -84,16 +84,16 @@ experiment:
 
     eval_stages:
       - name: eval_L0
-        episodes: 50
+        episodes: 100
         level: L0
       
       - name: eval_L1
-        episodes: 50
+        episodes: 100
         level: L1
 
-      #- name: eval_L2
-      #  episodes: 100
-      #  level: L2
+      - name: eval_L2
+        episodes: 100
+        level: L2
 
     # ═══════════════════════════════════════════
     # BC
@@ -119,6 +119,8 @@ experiment:
     # SAC
     # ═══════════════════════════════════════════
     sac_training:
+      action_mode: continuous  # "discrete" | "continuous"
+      action_dim: 4            # для continuous: [dx, dy, dz, speed]
       total_episodes: 500
       promote_threshold: 0.7
       promote_window: 100

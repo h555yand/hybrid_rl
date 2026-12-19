@@ -214,3 +214,229 @@ class DroneSACCritic(nn.Module):
         """
         q1, q2 = self.forward(state)
         return torch.min(q1, q2)
+
+# ══════════════════════════════════════════════════════════
+# CONTINUOUS SAC (Gaussian policy)
+# ══════════════════════════════════════════════════════════
+
+
+class DroneSACActorContinuous(nn.Module):
+    """Continuous SAC actor: state → Gaussian(dx, dy, dz, speed).
+
+    Output: 4D action in body frame
+      - dx, dy, dz: direction (tanh → [-1, 1])
+      - speed: speed fraction (sigmoid → [0, 1])
+
+    Env normalizes direction and applies yaw rotation.
+    """
+
+    LOG_STD_MIN = -5.0
+    LOG_STD_MAX = 2.0
+
+    def __init__(
+        self,
+        state_dim: int = 28,
+        action_dim: int = 4,
+        hidden_dim: int = 256,
+    ):
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+
+        self.encoder = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+        )
+        self.mu_head = nn.Linear(hidden_dim, action_dim)
+        self.log_std_head = nn.Linear(hidden_dim, action_dim)
+
+    def forward(
+        self, state: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass.
+
+        Args:
+            state: (batch, state_dim)
+
+        Returns:
+            mu: (batch, action_dim) — pre-squash mean
+            log_std: (batch, action_dim) — clamped log std
+        """
+        x = self.encoder(state)
+        mu = self.mu_head(x)
+        log_std = self.log_std_head(x).clamp(
+            self.LOG_STD_MIN, self.LOG_STD_MAX,
+        )
+        return mu, log_std
+
+    def sample(
+        self, state: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Sample action with reparameterization trick.
+
+        Returns:
+            action: (batch, 4) — [dx, dy, dz, speed]
+                dx, dy, dz ∈ [-1, 1] (tanh squashed)
+                speed ∈ [0, 1] (sigmoid squashed)
+            log_prob: (batch,) — log probability with
+                squashing correction
+        """
+        mu, log_std = self.forward(state)
+        std = log_std.exp()
+        dist = torch.distributions.Normal(mu, std)
+        x = dist.rsample()
+
+        # Squash: tanh for direction, sigmoid for speed
+        dir_squashed = torch.tanh(x[:, :3])
+        speed_squashed = torch.sigmoid(x[:, 3:])
+        action = torch.cat(
+            [dir_squashed, speed_squashed], dim=-1,
+        )
+
+        # Log prob with squashing correction
+        log_prob = dist.log_prob(x).sum(dim=-1)
+        # tanh correction: log|det(d tanh / dx)|
+        log_prob -= torch.log(
+            1 - dir_squashed.pow(2) + 1e-6
+        ).sum(dim=-1)
+        # sigmoid correction: log|det(d sigmoid / dx)|
+        log_prob -= torch.log(
+            speed_squashed * (1 - speed_squashed) + 1e-6
+        ).sum(dim=-1)
+
+        return action, log_prob
+
+    def sample_eval(
+        self,
+        state: torch.Tensor,
+        noise_scale: float = 0.05,
+    ) -> torch.Tensor:
+        """Deterministic action with optional small noise.
+
+        Args:
+            state: (batch, state_dim)
+            noise_scale: Gaussian noise std (0 = deterministic)
+
+        Returns:
+            action: (batch, 4)
+        """
+        mu, _ = self.forward(state)
+        dir_action = torch.tanh(mu[:, :3])
+        speed_action = torch.sigmoid(mu[:, 3:])
+        action = torch.cat(
+            [dir_action, speed_action], dim=-1,
+        )
+
+        if noise_scale > 0:
+            noise = torch.randn_like(action) * noise_scale
+            action = action + noise
+            action[:, :3] = action[:, :3].clamp(-1, 1)
+            action[:, 3:] = action[:, 3:].clamp(0, 1)
+
+        return action
+
+    def get_deterministic(
+        self, state: torch.Tensor,
+    ) -> torch.Tensor:
+        """Pure deterministic action (no noise).
+
+        Returns:
+            action: (batch, 4)
+        """
+        mu, _ = self.forward(state)
+        dir_action = torch.tanh(mu[:, :3])
+        speed_action = torch.sigmoid(mu[:, 3:])
+        return torch.cat(
+            [dir_action, speed_action], dim=-1,
+        )
+
+    def load_bc_weights(self, bc_state_dict: dict):
+        """Load weights from BC actor.
+
+        Transfers encoder weights if shapes match.
+        Head weights may differ (BC discrete vs SAC continuous).
+        """
+        own_state = self.state_dict()
+        loaded = 0
+        skipped = 0
+
+        for name, param in bc_state_dict.items():
+            if (
+                name in own_state
+                and own_state[name].shape == param.shape
+            ):
+                own_state[name].copy_(param)
+                loaded += 1
+            else:
+                skipped += 1
+
+        self.load_state_dict(own_state)
+        logger.info(
+            "BC weights loaded: %d transferred, %d skipped "
+            "(shape mismatch expected for head layers)",
+            loaded, skipped,
+        )
+
+
+class DroneSACCriticContinuous(nn.Module):
+    """Twin Q-network for continuous actions.
+
+    Input: concatenated (state, action) → Q scalar.
+    Two independent Q-networks for double-Q trick.
+    """
+
+    def __init__(
+        self,
+        state_dim: int = 28,
+        action_dim: int = 4,
+        hidden_dim: int = 256,
+    ):
+        super().__init__()
+        input_dim = state_dim + action_dim
+
+        self.q1 = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+        self.q2 = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, 1),
+        )
+
+    def forward(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass.
+
+        Args:
+            state: (batch, state_dim)
+            action: (batch, action_dim)
+
+        Returns:
+            (q1, q2) both (batch,)
+        """
+        sa = torch.cat([state, action], dim=-1)
+        return self.q1(sa).squeeze(-1), self.q2(sa).squeeze(-1)
+
+    def min_q(
+        self,
+        state: torch.Tensor,
+        action: torch.Tensor,
+    ) -> torch.Tensor:
+        """Min of twin Q-values.
+
+        Returns:
+            (batch,)
+        """
+        q1, q2 = self.forward(state, action)
+        return torch.min(q1, q2)

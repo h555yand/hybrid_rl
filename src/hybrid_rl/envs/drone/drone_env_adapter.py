@@ -162,24 +162,44 @@ class DroneEnvAdapter(EnvAdapter):
     ) -> Tuple[int, np.ndarray, int]:
         """Get SAC action proposal.
 
-        For discrete SAC: action_type = action_idx,
-        action_params = empty, discrete = action_idx.
+        For discrete SAC: action_type = action_idx.
+        For continuous SAC: action is [dx, dy, dz, speed],
+            converted to nearest discrete for Q-store comparison.
 
         Returns:
-            (action_type, action_params, discrete_action)
+            (discrete_action, action_params, discrete_action)
         """
         if self._sac_trainer is None:
             raise RuntimeError("SAC not available")
 
-        action_idx = self._sac_trainer.get_action(state)
-        return action_idx, np.zeros(3), action_idx
+        if self._sac_trainer.action_mode == "continuous":
+            raw_action = self._sac_trainer.get_action(
+                state, eval_mode=True,
+            )
+            discrete = self._continuous_to_discrete(raw_action)
+            return discrete, raw_action, discrete
+        else:
+            action_idx = self._sac_trainer.get_action(
+                state, eval_mode=True,
+            )
+            return action_idx, np.zeros(4), action_idx
 
     def sac_to_discrete(
         self,
         action_type: int,
         action_params: np.ndarray,
     ) -> int:
-        """For discrete SAC: identity mapping."""
+        """Convert SAC action to discrete.
+
+        For discrete SAC: identity.
+        For continuous SAC: nearest discrete from params.
+        """
+        if (
+            self._sac_trainer is not None
+            and self._sac_trainer.action_mode == "continuous"
+            and np.any(action_params != 0)
+        ):
+            return self._continuous_to_discrete(action_params)
         return action_type
 
     def compute_agreement(
@@ -190,39 +210,54 @@ class DroneEnvAdapter(EnvAdapter):
     ) -> Tuple[float, str, int]:
         """Compute agreement between Q and SAC proposals.
 
-        For discrete actions: simple comparison.
+        For discrete SAC: compare discrete indices.
+        For continuous SAC: compare direction vectors directly.
         """
-        sac_discrete = sac_type  # identity for discrete SAC
-
-        if q_discrete == sac_discrete:
-            return 1.0, "same", sac_discrete
-
-        # Check if actions are "neighbors" (similar direction)
+        # Get Q direction
         q_info = self._controller.action_space.get_info(
-            q_discrete
+            q_discrete,
         )
-        sac_info = self._controller.action_space.get_info(
-            sac_discrete
-        )
-
-        # Dot product of direction vectors
         q_dir = np.array([
             q_info.dir_x, q_info.dir_y, q_info.dir_z,
         ])
-        sac_dir = np.array([
-            sac_info.dir_x, sac_info.dir_y, sac_info.dir_z,
-        ])
-
         q_norm = np.linalg.norm(q_dir)
+
+        # Get SAC direction
+        if (
+            self._sac_trainer is not None
+            and self._sac_trainer.action_mode == "continuous"
+            and np.any(sac_params != 0)
+        ):
+            # Continuous: use raw direction from params
+            sac_dir = np.array(sac_params[:3], dtype=float)
+            sac_speed = float(sac_params[3]) if len(sac_params) > 3 else 1.0
+            sac_discrete = self._continuous_to_discrete(
+                sac_params,
+            )
+        else:
+            # Discrete: use action space direction
+            sac_info = self._controller.action_space.get_info(
+                sac_type,
+            )
+            sac_dir = np.array([
+                sac_info.dir_x, sac_info.dir_y, sac_info.dir_z,
+            ])
+            sac_speed = sac_info.speed
+            sac_discrete = sac_type
+
         sac_norm = np.linalg.norm(sac_dir)
 
         # Handle hover (zero direction)
         if q_norm < 1e-6 or sac_norm < 1e-6:
             if q_norm < 1e-6 and sac_norm < 1e-6:
                 return 1.0, "same", sac_discrete
+            if sac_speed < 0.1 and q_norm < 1e-6:
+                return 1.0, "same", sac_discrete
             return 0.25, "type_disagree", sac_discrete
 
-        dot = np.dot(q_dir / q_norm, sac_dir / sac_norm)
+        dot = float(
+            np.dot(q_dir / q_norm, sac_dir / sac_norm)
+        )
 
         if dot > 0.9:
             return 0.75, "neighbor", sac_discrete
@@ -238,3 +273,50 @@ class DroneEnvAdapter(EnvAdapter):
 
     def get_controller_config(self) -> dict:
         return self._controller.config
+    
+    def _continuous_to_discrete(
+        self, action: np.ndarray,
+    ) -> int:
+        """Find nearest discrete action to continuous.
+
+        Args:
+            action: [dx, dy, dz, speed] or [dx, dy, dz]
+
+        Returns:
+            Nearest discrete action index.
+        """
+        speed = (
+            float(action[3]) if len(action) > 3 else 1.0
+        )
+        if speed < 0.1:
+            return self._controller.action_space.IDX_HOVER
+
+        dx = float(action[0])
+        dy = float(action[1])
+        dz = float(action[2])
+        dir_norm = np.sqrt(dx * dx + dy * dy + dz * dz)
+        if dir_norm < 1e-6:
+            return self._controller.action_space.IDX_HOVER
+
+        dx /= dir_norm
+        dy /= dir_norm
+        dz /= dir_norm
+
+        best_idx = 0
+        best_sim = -999.0
+        action_space = self._controller.action_space
+        for idx in range(action_space.NUM_ACTIONS):
+            info = action_space.get_info(idx)
+            if info.speed < 1e-6:
+                continue
+            sim = (
+                dx * info.dir_x
+                + dy * info.dir_y
+                + dz * info.dir_z
+            )
+            if sim > best_sim:
+                best_sim = sim
+                best_idx = idx
+
+        return best_idx
+

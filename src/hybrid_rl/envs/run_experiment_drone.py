@@ -51,6 +51,48 @@ class NumpyEncoder(json.JSONEncoder):
             return obj.tolist()
         return super().default(obj)
 
+def _continuous_to_discrete(
+    action: np.ndarray,
+    action_space,
+) -> int:
+    """Find nearest discrete action to continuous action.
+
+    Args:
+        action: [dx, dy, dz, speed] in body frame
+        action_space: DroneActionSpaceVel instance
+
+    Returns:
+        Nearest discrete action index
+    """
+    speed = float(action[3]) if len(action) > 3 else 1.0
+    if speed < 0.1:
+        return action_space.IDX_HOVER
+
+    dx, dy, dz = float(action[0]), float(action[1]), float(action[2])
+    dir_norm = np.sqrt(dx * dx + dy * dy + dz * dz)
+    if dir_norm < 1e-6:
+        return action_space.IDX_HOVER
+
+    dx /= dir_norm
+    dy /= dir_norm
+    dz /= dir_norm
+
+    best_idx = 0
+    best_sim = -999.0
+    for idx in range(action_space.NUM_ACTIONS):
+        info = action_space.get_info(idx)
+        if info.speed < 1e-6:
+            continue  # skip hover
+        sim = (
+            dx * info.dir_x
+            + dy * info.dir_y
+            + dz * info.dir_z
+        )
+        if sim > best_sim:
+            best_sim = sim
+            best_idx = idx
+
+    return best_idx
 
 # ═══════════════════════════════════════════════════════
 # Config
@@ -1448,9 +1490,14 @@ def train_sac(config: dict):
     # ══════════════════════════════════════════════════
     # Create SAC trainer
     # ══════════════════════════════════════════════════
+    action_mode = sac_cfg.get("action_mode", "discrete")
+    action_dim = sac_cfg.get("action_dim", 4)
+
     trainer = DroneSACTrainer(
         state_dim=28,
         num_actions=rl_cfg.get("num_actions", 13),
+        action_dim=action_dim,
+        action_mode=action_mode,
         hidden_dim=sac_cfg.get("hidden_dim", 256),
         gamma=sac_cfg.get("gamma", 0.95),
         batch_size=sac_cfg.get("batch_size", 256),
@@ -1462,6 +1509,11 @@ def train_sac(config: dict):
         lr_actor=sac_cfg.get("lr_actor", 3e-4),
         lr_critic=sac_cfg.get("lr_critic", 3e-4),
         lr_alpha=sac_cfg.get("lr_alpha", 3e-4),
+    )
+
+    logger.info(
+        "SAC trainer created: action_mode=%s, action_dim=%d",
+        action_mode, action_dim,
     )
 
     # ══════════════════════════════════════════════════
@@ -1543,17 +1595,13 @@ def train_sac(config: dict):
     level_episodes: dict[int, int] = {}
 
     logger.info(
-        "SAC training: %d levels, %d episodes, "
-        "promote=%.0f%%/%d, bc=%.1f→%.1f, "
-        "actor_warmup=%d (+%d/level), "
-        "gamma=%.2f, CQL=%s(%.1f), seed=%d",
-        len(curriculum_levels), total_episodes,
-        promote_threshold * 100, promote_window,
-        trainer.bc_lambda_init, trainer.bc_lambda_min,
-        actor_warmup_episodes, actor_warmup_per_level,
-        sac_cfg.get("gamma", 0.95),
-        use_cql, cql_alpha, sac_seed,
+        f"SAC training: {len(curriculum_levels)} levels, {total_episodes} episodes, "
+        f"action={action_mode}, promote={promote_threshold * 100:.0f}%/{promote_window}, "
+        f"bc={trainer.bc_lambda_init:.1f}→{trainer.bc_lambda_min:.1f}, "
+        f"actor_warmup={actor_warmup_episodes} (+{actor_warmup_per_level}/level), "
+        f"gamma={sac_cfg.get('gamma', 0.95):.2f}, CQL={use_cql}({cql_alpha:.1f}), seed={sac_seed}"
     )
+
     for i, lvl in enumerate(curriculum_levels):
         logger.info(
             "  L%d: %s (dist=%.0f-%.0f, obs=%s/%d, trap=%.0f%%)",
@@ -1597,20 +1645,17 @@ def train_sac(config: dict):
         termination = "timeout"
         success = False
 
+        prev_state_norm = None
+        prev_action = None
+        prev_continuous_action = None  # NEW
+        ep_steps = 0
+
         # ── Step loop ──
         for step in range(sac_max_steps):
             state = controller._compute_state(sensor_data)
             state_norm = trainer.normalize_state(state)
 
-            # SAC action
-            state_t = torch.FloatTensor(
-                state_norm.astype(np.float32),
-            ).unsqueeze(0)
-            with torch.no_grad():
-                action, _, _ = trainer.actor.sample(state_t)
-            action_idx = int(action[0].item())
-
-            # Store previous transition
+            # ── Store previous transition ──
             if prev_state_norm is not None:
                 prev_reward = float(
                     controller._episode_transitions[-1]["reward"]
@@ -1620,18 +1665,55 @@ def train_sac(config: dict):
                 norm_reward = reward_normalizer.normalize(
                     prev_reward,
                 )
+                if action_mode == "continuous":
+                    store_action = prev_continuous_action
+                else:
+                    store_action = prev_action
                 trainer.buffer.add(
                     state=prev_state_norm,
-                    action=prev_action,
+                    action=store_action,
                     reward=norm_reward,
                     next_state=state_norm,
                     done=False,
                 )
 
-            # Execute
-            sensor_data = env.step_discrete(
-                action_idx, controller.action_space,
-            )
+            # SAC action
+            if action_mode == "continuous":
+                raw_action = trainer.get_action(state)
+                # Normalize direction
+                dir_vec = raw_action[:3]
+                dir_norm = np.linalg.norm(dir_vec)
+                if dir_norm > 1e-6:
+                    dir_vec = dir_vec / dir_norm
+                else:
+                    dir_vec = np.array([0.0, 0.0, 0.0])
+                continuous_action = np.array([
+                    dir_vec[0], dir_vec[1], dir_vec[2],
+                    float(np.clip(raw_action[3], 0.0, 1.0)),
+                ], dtype=np.float64)
+
+                # Execute continuous action
+                world_action = env._body_to_world_action(
+                    continuous_action,
+                )
+                sensor_data = env._step_action(world_action)
+
+                # For controller tracking, find nearest discrete
+                action_idx = _continuous_to_discrete(
+                    raw_action, controller.action_space,
+                )
+            else:
+                state_t = torch.FloatTensor(
+                    state_norm.astype(np.float32),
+                ).unsqueeze(0)
+                with torch.no_grad():
+                    action, _, _ = trainer.actor.sample(state_t)
+                action_idx = int(action[0].item())
+
+                # Execute discrete action
+                sensor_data = env.step_discrete(
+                    action_idx, controller.action_space,
+                )
 
             # Controller tracks for reward/termination
             controller.update_only(
@@ -1642,6 +1724,8 @@ def train_sac(config: dict):
 
             prev_state_norm = state_norm.copy()
             prev_action = action_idx
+            if action_mode == "continuous":
+                prev_continuous_action = raw_action.copy()
             ep_steps = step + 1
 
             # SAC update
@@ -1691,9 +1775,13 @@ def train_sac(config: dict):
             norm_terminal_reward = reward_normalizer.normalize(
                 terminal_reward,
             )
+            if action_mode == "continuous":
+                store_action = prev_continuous_action
+            else:
+                store_action = prev_action
             trainer.buffer.add(
                 state=prev_state_norm,
-                action=prev_action,
+                action=store_action,
                 reward=norm_terminal_reward,
                 next_state=terminal_norm,
                 done=True,
@@ -1732,9 +1820,17 @@ def train_sac(config: dict):
                 else:
                     tr_next = terminal_norm
                     tr_done = True
+
+                if action_mode == "continuous":
+                    elite_action = controller.action_space.to_continuous(
+                        int(tr["action"]),
+                    ).astype(np.float32)
+                else:
+                    elite_action = int(tr["action"])
+
                 trainer.buffer.add_elite(
                     state=tr_state,
-                    action=int(tr["action"]),
+                    action=elite_action,
                     reward=tr_reward,
                     next_state=tr_next,
                     done=tr_done,
@@ -2089,7 +2185,7 @@ def _eval_sac_quick(
     rl_cfg = config["rl_config"]
     max_steps = rl_cfg["max_steps_per_goal"]
     sac_max_steps = config.get("sac_training", {}).get(
-        "max_steps_per_episode", 2000,
+        "max_steps_per_episode", 4000,
     )
 
     env = PyBulletDroneEnv(
@@ -2103,7 +2199,8 @@ def _eval_sac_quick(
     )
 
     controller = DroneControllerVel(
-        agent_id="sac_eval", config={**rl_cfg, "mode": "eval"},
+        agent_id="sac_eval",
+        config={**rl_cfg, "mode": "eval"},
     )
 
     if eval_stage is None:
@@ -2138,27 +2235,50 @@ def _eval_sac_quick(
         controller.set_new_goal(goal_pose, pos)
 
         for step in range(sac_max_steps):
+            # 1. Compute state
             state = controller._compute_state(sensor_data)
-            action_idx = sac_trainer.get_action(
-                state, eval_mode=True,
-            )
 
-            sensor_data = env.step_discrete(
-                action_idx, controller.action_space,
-            )
+            # 2. Get action & execute
+            if sac_trainer.action_mode == "continuous":
+                raw_action = sac_trainer.get_action(
+                    state, eval_mode=True,
+                )
+                dir_vec = raw_action[:3]
+                dir_norm = np.linalg.norm(dir_vec)
+                if dir_norm > 1e-6:
+                    dir_vec = dir_vec / dir_norm
+                else:
+                    dir_vec = np.array([0.0, 0.0, 0.0])
+                continuous_action = np.array([
+                    dir_vec[0], dir_vec[1], dir_vec[2],
+                    float(np.clip(raw_action[3], 0.0, 1.0)),
+                ], dtype=np.float64)
+                world_action = env._body_to_world_action(
+                    continuous_action,
+                )
+                sensor_data = env._step_action(world_action)
+                action_idx = _continuous_to_discrete(
+                    raw_action, controller.action_space,
+                )
+            else:
+                action_idx = sac_trainer.get_action(
+                    state, eval_mode=True,
+                )
+                sensor_data = env.step_discrete(
+                    action_idx, controller.action_space,
+                )
 
-            # FIX #7: обновляем внутреннее состояние контроллера
-            # (flight_phase, avoidance_direction, position/distance history)
+            # 3. Update controller state
             controller.update_only(
                 np.array(sensor_data["position"]),
                 sensor_data, action_idx,
                 "sac", "sac_eval",
             )
 
-            done, termination = controller._check_termination(
-                sensor_data,
+            # 4. Check termination
+            done, termination = (
+                controller._check_termination(sensor_data)
             )
-
             if done:
                 if termination == "goal_reached":
                     successes += 1
@@ -2193,29 +2313,41 @@ def eval_sac(config: dict):
     trainer = DroneSACTrainer.load(sac_dir)
     logger.info("Loaded SAC from %s", sac_dir)
 
-    eval_episodes = sac_cfg.get("eval_episodes", 200)
-    sr = _eval_sac_quick(
-        config, trainer, num_episodes=eval_episodes,
-    )
+    all_results = {}
 
-    print(f"\n{'='*50}")
-    print("SAC EVALUATION")
-    print(f"{'='*50}")
-    print(f"  Model: {sac_dir}")
-    print(f"  Episodes: {eval_episodes}")
-    print(f"  Success rate: {sr:.1%}")
-    print(f"  Stats: {trainer.get_stats()}")
-    print(f"{'='*50}")
+    eval_stages = config.get("eval_stages", [])
+    eval_seeds = config.get("eval_seeds", [44])
+
+    for stage_idx, stage in enumerate(eval_stages):
+        # Resolve level reference
+        level_ref = stage.get("level")
+        if level_ref:
+            level_cfg = resolve_level(config, level_ref)
+            stage = {**level_cfg, **stage}
+
+        stage_name = stage["name"]
+        episodes = stage.get("episodes", 100)
+
+        sr = _eval_sac_quick(
+            config, trainer, num_episodes=episodes, seed=eval_seeds[0], eval_stage=stage
+        )
+
+        all_results[stage_name] = {
+            "stage_name": stage_name,
+            "success_rate": round(sr, 2),
+            "episodes": episodes,
+            "model_dir": sac_dir,
+        }
+
+        logger.info(f"\n{'='*50}")
+        logger.info("SAC EVALUATION")
+        logger.info(all_results[stage_name])
+        logger.info(f"\n{'='*50}")
 
     log_dir = Path(log_cfg.get("output_dir", "results/drone_vel"))
     log_dir.mkdir(parents=True, exist_ok=True)
     with (log_dir / "sac_eval_results.json").open("w") as f:
-        json.dump({
-            "success_rate": round(sr, 4),
-            "episodes": eval_episodes,
-            "model_dir": sac_dir,
-            "stats": trainer.get_stats(),
-        }, f, indent=2, cls=NumpyEncoder)
+        json.dump(all_results, f, indent=2, cls=NumpyEncoder)
 
 # ═══════════════════════════════════════════════════════
 # Adaptive for Drones
