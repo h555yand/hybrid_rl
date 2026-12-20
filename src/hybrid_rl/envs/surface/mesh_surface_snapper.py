@@ -1099,7 +1099,7 @@ class MeshSurfaceSnapper:
 
             if (
                 dot_away < 0.5
-                and dot_away > -0.3   # ← NEW: reject opposite normals
+                # and dot_away > -0.3   # ← NEW: reject opposite normals
                 and d_away[0] < step_size * 3.0
             ):
                 candidate_pos = cl_away[0] + n_away * 2.0
