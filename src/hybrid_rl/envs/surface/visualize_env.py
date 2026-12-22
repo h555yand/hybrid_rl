@@ -408,7 +408,8 @@ class EpisodeVisualizer:
         if self.visualize_mode == "video":
             create_video_from_frames(ep_dir, fps=5)
 
-        self.counts[key] += 1
+        if self.counts.get(key, -1) >= 0:
+            self.counts[key] += 1
         logger.info(
             "Saved episode %s to %s (%s)",
             episode_id, ep_dir, self.visualize_mode,
