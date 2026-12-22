@@ -179,8 +179,9 @@ class AdaptiveTrainingManager:
             std = states_arr.std(axis=0)
             std = np.maximum(std, min_std)
             return mean, std
-        
-        def _sample_mix(current_list, replay_list, current_ratio: float, replay_cap: int | None = None, rng=None):
+
+        from typing import Optional
+        def _sample_mix(current_list, replay_list, current_ratio: float, replay_cap: Optional[int] = None, rng=None):
             current_list = list(current_list) if current_list else []
             replay_list = list(replay_list) if replay_list else []
             if rng is None:
@@ -211,6 +212,10 @@ class AdaptiveTrainingManager:
                 rep = [replay_list[i] for i in idx]
 
             return current_list + rep
+
+        if self.mesh_name is None or self.data_dir is None:
+            logger.info("Sleep Q-norm: self.mesh_name is None")
+            return
 
         mesh_name = self.mesh_name
         log_dir = self.data_dir / f"adaptive_logs_{mesh_name}"
