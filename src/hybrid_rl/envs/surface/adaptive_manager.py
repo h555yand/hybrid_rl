@@ -70,6 +70,7 @@ class AdaptiveTrainingManager:
         q_load_dir = None,
         data_dir = None,
         all_config = None,
+        sac_proven_threshold: float = 0.8,
     ):
         self.controller = controller
         self.env = env
@@ -133,7 +134,8 @@ class AdaptiveTrainingManager:
             self.arbitrator = Arbitrator(
                 controller=controller,
                 temperature_override=config.get("temperature_override", None),
-                force_heuristic=force_heuristic
+                force_heuristic=force_heuristic,
+                sac_proven_threshold=sac_proven_threshold
             )
         else:
             self.arbitrator = None
