@@ -18,7 +18,26 @@ We then evaluate adaptive deployment on a new hollow vase object. On vase, the a
 Q-store learns online during adaptation and improves vase success rate from 58% to 99% on L0 and from 30% to 58% on L2. SAC needs online retraining on collected trails in sleep mode and improves vase success rate from 78% to 100% on L0 and from 41% to 98% on L2.
 After Q-store online adaptation and SAC sleep consolidation, we evaluate adaptive mode again on 350 episodes. The heuristics are no longer selected on vase, while the total success rate reaches 98% and Q-store L2 improves to 68%.
 
-This project investigates whether the same bio-inspired hybrid architecture applies to a fundamentally different domain: 3D free flight with dynamic obstacle avoidance. We adapt the state representation, action space, and behavioral phases to drone navigation in PyBullet (VelocityAviary), and present initial Phase 1 results (Q-learning with heuristic guidance) as a foundation for the full pipeline.
+This project investigates whether the same bio-inspired hybrid architecture applies to a fundamentally different domain: 3D free flight with dynamic obstacle avoidance. We adapt the state representation, action space, and behavioral phases to drone navigation in PyBullet (VelocityAviary), and present initial 
+
+This repository currently implements **Phase 1 end-to-end (Q-store + heuristic blending)** and a working **continuous-action SAC (Phase 2)** with BC warm-start. Adaptive and sleep consolidation loops are implemented and ready for experiments.
+
+### Drone navigation results (current)
+
+**Q-store (Phase 1) evaluation:**
+| Level | Success Rate | Collisions | Timeouts |
+|------:|-------------:|-----------:|---------:|
+| L0 | 88% (44/50) | 4 | 2 |
+| L1 | 64% (32/50) | 2 | 16 |
+
+**Continuous SAC (Phase 2) status (in progress):**
+- L0 train SR: **98%**
+- L0 eval SR (best): **64%**
+- L1 train SR: **17%** (degrades after promotion)
+- Critic loss: **~156** (unstable)
+
+> The current focus is stabilizing continuous SAC on L1+ (critic stability, BC anchoring, reward/transition consistency, and curriculum promotion settings).
+
 
 ---
 
@@ -432,6 +451,21 @@ Pre-generated expert trajectories through trap scenarios are loaded into Q-store
 
 This is analogous to the parent project's heuristic-guided exploration in Phase 1 — providing a knowledge bootstrap that Q-learning refines through experience. The demonstrations are not a runtime dependency; they are a one-time Q-store initialization.
 
+
+### 8.6 SAC Continuous action interface
+
+In continuous SAC mode the actor outputs:
+
+```
+action = [dx, dy, dz, speed]  (body frame)
+```
+
+- `(dx, dy, dz)` is squashed with `tanh` and normalized to a direction.
+- `speed` is squashed with `sigmoid` to `[0, 1]`.
+- The environment converts body-frame action into world-frame velocity command.
+
+For arbitration compatibility, continuous actions can be mapped back to the nearest discrete action via cosine similarity.
+
 ---
 
 ## 9. Curriculum Learning
@@ -480,15 +514,27 @@ When stuck: random action probability increases progressively (15% → 50%), and
 
 ## 10. Results
 
-### Evaluation (unseen scenarios)
+### Evaluation (Q-store controller, ε = 0.02)
 
-============================================================
-EVALUATION SUMMARY ε = 0.02
-============================================================
-  eval_L0                       : SR=100% (100/100) col=0 tout=0
-  eval_L1                       : SR=68% (68/100) col=4 tout=28
-  eval_L2                       : SR=56% (56/100) col=3 tout=41  
----
+```text
+eval_L0 : SR=88% (44/50)  col=4  tout=2
+eval_L1 : SR=64% (32/50)  col=2  tout=16
+```
+
+Interpretation:
+- On **L0** failures are mostly collisions (proximity handling / aggressive approach).
+- On **L1** failures are dominated by **timeouts**, suggesting trap-like local minima / inefficient avoidance trajectories rather than unsafe flight.
+
+### Continuous SAC (online training, BC warm-start)
+
+At episode 200/500:
+
+- Promotion reached **L1**
+- L0 SR: **98%**
+- L1 SR: **17%**
+- Best eval SR so far: **64%** (L1)
+- Critic loss mean: **156** (unstable)
+- Buffers: online ~540k, BC 50k, elite 100k transitions
 
 ## 11. Known Limitations
 
@@ -502,17 +548,6 @@ HER rewards progress toward the goal, but trap escape often requires initially m
 
 ## 12. Planned Development
 
-Following the validated pipeline from the parent project:
-
-### Behavioral Cloning
-Extract successful Q-learning trajectories → train SAC actor via supervised learning. The 13 discrete actions collapse into continuous velocity commands (direction angle + speed), mirroring the surface project's 8 tangential directions → continuous angle transformation.
-
-### SAC Training
-Warm-start SAC from BC weights → refine with RL. Continuous actions should improve obstacle avoidance smoothness and goal approach precision.
-
-### Adaptive Arbitration
-Per-step source selection: Q-store confidence × track record → choose Q, SAC, or heuristic.
-
 ### Automatic Demonstration Generation
 Replace hand-crafted waypoints with RRT path planning through procedurally generated traps. Combined with auto-harvesting of successful escape trajectories from training, this enables unlimited demonstration diversity without manual effort.
 
@@ -520,8 +555,84 @@ Replace hand-crafted waypoints with RRT path planning through procedurally gener
 The body-frame state representation is designed for transfer. A real drone needs only to provide the same 28D state vector from its sensors (IMU for velocity/angular rates, depth camera for obstacle rays, GPS/SLAM for goal direction).
 
 ## 13. Getting Started
-- modify src/hybrid_rl/configs/drone_vel_experiment.yaml
-- run src/hybrid_rl/envs/run_experiment_drone.py
+
+### Install / prerequisites
+- Python 3.10+
+- PyBullet
+- NumPy, PyYAML
+- PyTorch (for BC + SAC)
+
+### Main config
+Edit:
+
+- `src/hybrid_rl/configs/drone_vel_experiment.yaml`
+
+### Run modes
+
+All entrypoints use:
+
+```bash
+python src/hybrid_rl/envs/run_experiment_drone.py configs/drone_vel_experiment.yaml
+```
+
+Enable stages via flags in YAML:
+
+#### 1) Train Q-store (Phase 1)
+```yaml
+do_train: true
+do_eval: true
+do_heur_eval: false
+```
+
+#### 2) Collect BC dataset from evaluation
+```yaml
+do_eval: true
+bc_collection:
+  collect_bc: true
+```
+
+(Optional) collect heuristic trajectories too:
+```yaml
+do_heur_eval: true
+```
+
+#### 3) Train BC model (discrete actions)
+```yaml
+do_train_bc: true
+```
+
+BC artifacts:
+- `checkpoints/drone_vel/bc_model/`
+- `checkpoints/drone_vel/bc_model/bc_data.pkl`
+
+#### 4) Train SAC (continuous or discrete)
+```yaml
+do_train_sac: true
+do_eval_sac: true
+
+sac_training:
+  action_mode: continuous   # "discrete" | "continuous"
+  action_dim: 4             # [dx, dy, dz, speed]
+```
+
+SAC checkpoints:
+- `checkpoints/drone_vel/sac_trained/{best,latest,final}/`
+
+#### 5) Adaptive deployment (Q-store online + arbitration)
+```yaml
+do_adaptive: true
+```
+
+Adaptive checkpoints/logs:
+- `checkpoints/drone_vel_adaptive/`
+- `results/drone_vel_adaptive/`
+
+#### 6) Sleep consolidation (offline SAC update from adaptive trails)
+```yaml
+do_sleep: true
+```
+
+---
 
 ---
 ## Citation
