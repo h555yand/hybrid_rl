@@ -6,6 +6,7 @@ We extend the hybrid reinforcement learning architecture originally developed fo
 
 The parent project demonstrated the promising results of combination: **episodic memory** (HNSW Q-store), **parametric skills** (SAC), **geometric heuristics**, and **adaptive arbitration**.
 In a trimesh simulator, we first train the system on three primitive meshes (cube, sphere, cylinder). 
+
 ### Cross-method evaluation results after training
 | Object | Q-Learning | SAC | Heuristic |
 |--------|:----------:|:---:|:---------:|
@@ -14,7 +15,7 @@ In a trimesh simulator, we first train the system on three primitive meshes (cub
 | **cylinder** | 90% | 98% | 93% |
 
 We then evaluate adaptive deployment on a new hollow vase object. On vase, the adaptive controller reaches 92% success after 350 episodes with heuristics as fallback for unknown cases: (L0) the goal and the agent are on the inner wall with negative curvature, (L2) the goal is on the opposite side of the wall, so the agent must reach a rim/edge first and then crawl to the goal.
-Q-store learns online during adaptation and improves vase success rate from 58% to 99% on L0 and from 33% to 57% on L2. SAC needs online retraining on collected trails in sleep mode and improves vase success rate from 78% to 100% on L0 and from 41% to 98% on L2.
+Q-store learns online during adaptation and improves vase success rate from 58% to 99% on L0 and from 30% to 58% on L2. SAC needs online retraining on collected trails in sleep mode and improves vase success rate from 78% to 100% on L0 and from 41% to 98% on L2.
 After Q-store online adaptation and SAC sleep consolidation, we evaluate adaptive mode again on 350 episodes. The heuristics are no longer selected on vase, while the total success rate reaches 98% and Q-store L2 improves to 68%.
 
 This project investigates whether the same bio-inspired hybrid architecture applies to a fundamentally different domain: 3D free flight with dynamic obstacle avoidance. We adapt the state representation, action space, and behavioral phases to drone navigation in PyBullet (VelocityAviary), and present initial Phase 1 results (Q-learning with heuristic guidance) as a foundation for the full pipeline.
@@ -480,12 +481,6 @@ When stuck: random action probability increases progressively (15% → 50%), and
 ## 10. Results
 
 ### Evaluation (unseen scenarios)
-============================================================
-EVALUATION SUMMARY ε = 0.1
-============================================================
-  eval_medium_with_obs          : SR=68% (68/100) col=13 tout=19
-  eval_far_dense                : SR=58% (58/100) col=11 tout=31
-
 
 ============================================================
 EVALUATION SUMMARY ε = 0.02
@@ -509,13 +504,13 @@ HER rewards progress toward the goal, but trap escape often requires initially m
 
 Following the validated pipeline from the parent project:
 
-### Phase 2: Behavioral Cloning
+### Behavioral Cloning
 Extract successful Q-learning trajectories → train SAC actor via supervised learning. The 13 discrete actions collapse into continuous velocity commands (direction angle + speed), mirroring the surface project's 8 tangential directions → continuous angle transformation.
 
-### Phase 3: SAC Training
+### SAC Training
 Warm-start SAC from BC weights → refine with RL. Continuous actions should improve obstacle avoidance smoothness and goal approach precision.
 
-### Phase 4: Adaptive Arbitration
+### Adaptive Arbitration
 Per-step source selection: Q-store confidence × track record → choose Q, SAC, or heuristic.
 
 ### Automatic Demonstration Generation
