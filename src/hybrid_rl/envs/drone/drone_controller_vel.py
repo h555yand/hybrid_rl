@@ -608,6 +608,10 @@ class DroneControllerVel:
 
         # Handle termination
         if done:
+            if self._prev_state is None:
+                reward = self._compute_terminal_reward(termination)
+                self._episode_reward += reward
+
             if termination == "goal_reached" and self.is_training:
                 self._apply_success_backup()
             if termination == "collision" and self.is_training:
@@ -1551,13 +1555,12 @@ class DroneControllerVel:
                     tangent_speed = abs(vel_dx * tangent_x + vel_dy * tangent_y)
                     reward += tangent_speed * cfg.get("reward_tangent_progress", 0.3)
             
-            # Bonus for clearing obstacle
-            prev_phase = int(prev_state[14])
-            if prev_phase == FlightPhase.AVOID_OBSTACLE:
-                if not sensor_data.get("path_blocked", False):
-                    reward += cfg.get(
-                        "reward_obstacle_cleared", 10.0
-                    )
+            # Bonus for clearing obstacle: only on transition blocked -> unblocked
+            if prev_sensor is not None:
+                prev_blocked = bool(prev_sensor.get("path_blocked", False))
+                curr_blocked = bool(sensor_data.get("path_blocked", False))
+                if prev_blocked and not curr_blocked:
+                    reward += cfg.get("reward_obstacle_cleared", 10.0)
 
         # Oscillation penalty
         if len(self._distance_history) > 10:

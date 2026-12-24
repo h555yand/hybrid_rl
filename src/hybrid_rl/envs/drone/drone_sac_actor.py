@@ -245,7 +245,7 @@ class DroneSACActorContinuous(nn.Module):
     """
 
     LOG_STD_MIN = -5.0
-    LOG_STD_MAX = 2.0
+    LOG_STD_MAX = 0.0
 
     def __init__(
         self,
@@ -304,67 +304,62 @@ class DroneSACActorContinuous(nn.Module):
 
         # Squash: tanh for direction, sigmoid for speed
         dir_squashed = torch.tanh(x[:, :3])
+        dir_norm = dir_squashed.norm(dim=-1, keepdim=True)
+        dir_squashed = dir_squashed / (dir_norm + 1e-6)
         speed_squashed = torch.sigmoid(x[:, 3:])
-        action = torch.cat(
-            [dir_squashed, speed_squashed], dim=-1,
-        )
+        # IMPORTANT: clamp away from 0/1 for stable log_prob correction
+        speed_squashed = speed_squashed.clamp(1e-4, 1.0 - 1e-4)
 
-        # Log prob with squashing correction
+        action = torch.cat([dir_squashed, speed_squashed], dim=-1)
+
         log_prob = dist.log_prob(x).sum(dim=-1)
-        # tanh correction: log|det(d tanh / dx)|
-        log_prob -= torch.log(
-            1 - dir_squashed.pow(2) + 1e-6
-        ).sum(dim=-1)
-        # sigmoid correction: log|det(d sigmoid / dx)|
-        log_prob -= torch.log(
-            speed_squashed * (1 - speed_squashed) + 1e-6
-        ).sum(dim=-1)
+
+        # tanh correction
+        log_prob -= torch.log(1 - dir_squashed.pow(2) + 1e-6).sum(dim=-1)
+
+        # sigmoid correction (stable because we clamped)
+        log_prob -= torch.log(speed_squashed * (1 - speed_squashed) + 1e-6).sum(dim=-1)
 
         return action, log_prob
 
-    def sample_eval(
-        self,
-        state: torch.Tensor,
-        noise_scale: float = 0.05,
-    ) -> torch.Tensor:
-        """Deterministic action with optional small noise.
-
-        Args:
-            state: (batch, state_dim)
-            noise_scale: Gaussian noise std (0 = deterministic)
-
-        Returns:
-            action: (batch, 4)
-        """
+    def sample_eval(self, state: torch.Tensor, noise_scale: float = 0.05) -> torch.Tensor:
         mu, _ = self.forward(state)
+
         dir_action = torch.tanh(mu[:, :3])
         speed_action = torch.sigmoid(mu[:, 3:])
-        action = torch.cat(
-            [dir_action, speed_action], dim=-1,
-        )
+        speed_action = speed_action.clamp(1e-4, 1.0 - 1e-4)
+
+        action = torch.cat([dir_action, speed_action], dim=-1)
 
         if noise_scale > 0:
             noise = torch.randn_like(action) * noise_scale
             action = action + noise
             action[:, :3] = action[:, :3].clamp(-1, 1)
-            action[:, 3:] = action[:, 3:].clamp(0, 1)
+            action[:, 3:] = action[:, 3:].clamp(1e-4, 1.0 - 1e-4)
+
+        # normalize direction AFTER noise/clamp
+        d = action[:, :3]
+        d = d / (d.norm(dim=-1, keepdim=True) + 1e-6)
+        action[:, :3] = d
 
         return action
 
-    def get_deterministic(
-        self, state: torch.Tensor,
-    ) -> torch.Tensor:
+    def get_deterministic(self, state: torch.Tensor) -> torch.Tensor:
         """Pure deterministic action (no noise).
 
         Returns:
             action: (batch, 4)
         """
         mu, _ = self.forward(state)
+
         dir_action = torch.tanh(mu[:, :3])
+        dir_norm = dir_action.norm(dim=-1, keepdim=True)
+        dir_action = dir_action / (dir_norm + 1e-6)
+
         speed_action = torch.sigmoid(mu[:, 3:])
-        return torch.cat(
-            [dir_action, speed_action], dim=-1,
-        )
+        speed_action = speed_action.clamp(1e-4, 1.0 - 1e-4)
+
+        return torch.cat([dir_action, speed_action], dim=-1)
 
     def load_bc_weights(self, bc_state_dict: dict):
         """Load weights from BC actor.

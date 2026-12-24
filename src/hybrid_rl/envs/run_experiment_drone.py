@@ -1509,6 +1509,7 @@ def train_sac(config: dict):
         lr_actor=sac_cfg.get("lr_actor", 3e-4),
         lr_critic=sac_cfg.get("lr_critic", 3e-4),
         lr_alpha=sac_cfg.get("lr_alpha", 3e-4),
+        tau=sac_cfg.get("tau", 0.001),
     )
 
     logger.info(
@@ -1679,28 +1680,27 @@ def train_sac(config: dict):
 
             # SAC action
             if action_mode == "continuous":
-                raw_action = trainer.get_action(state)
-                # Normalize direction
-                dir_vec = raw_action[:3]
-                dir_norm = np.linalg.norm(dir_vec)
-                if dir_norm > 1e-6:
-                    dir_vec = dir_vec / dir_norm
-                else:
-                    dir_vec = np.array([0.0, 0.0, 0.0])
-                continuous_action = np.array([
-                    dir_vec[0], dir_vec[1], dir_vec[2],
-                    float(np.clip(raw_action[3], 0.0, 1.0)),
-                ], dtype=np.float64)
+                actor_active = (ep >= actor_warmup_until)
+                use_low_noise_rollout = ((not actor_active) and (current_level > 0))
+                use_low_noise_rollout = False
 
-                # Execute continuous action
-                world_action = env._body_to_world_action(
-                    continuous_action,
+                raw_action = trainer.get_action(
+                    state,
+                    eval_mode=use_low_noise_rollout,
                 )
+
+                # Actor already outputs unit direction now.
+                executed_action_body = np.array(raw_action, dtype=np.float32).copy()
+                executed_action_body[:3] = np.clip(executed_action_body[:3], -1.0, 1.0)
+                executed_action_body[3] = float(np.clip(executed_action_body[3], 0.0, 1.0))
+
+                # Execute in env (world frame)
+                world_action = env._body_to_world_action(executed_action_body)
                 sensor_data = env._step_action(world_action)
 
-                # For controller tracking, find nearest discrete
+                # For controller tracking, map EXECUTED action to nearest discrete
                 action_idx = _continuous_to_discrete(
-                    raw_action, controller.action_space,
+                    executed_action_body, controller.action_space,
                 )
             else:
                 state_t = torch.FloatTensor(
@@ -1725,7 +1725,7 @@ def train_sac(config: dict):
             prev_state_norm = state_norm.copy()
             prev_action = action_idx
             if action_mode == "continuous":
-                prev_continuous_action = raw_action.copy()
+                prev_continuous_action = executed_action_body.copy()
             ep_steps = step + 1
 
             # SAC update
@@ -1825,6 +1825,10 @@ def train_sac(config: dict):
                     elite_action = controller.action_space.to_continuous(
                         int(tr["action"]),
                     ).astype(np.float32)
+                    d = elite_action[:3]
+                    n = np.linalg.norm(d)
+                    if n > 1e-6:
+                        elite_action[:3] = d / n
                 else:
                     elite_action = int(tr["action"])
 
@@ -2243,22 +2247,15 @@ def _eval_sac_quick(
                 raw_action = sac_trainer.get_action(
                     state, eval_mode=True,
                 )
-                dir_vec = raw_action[:3]
-                dir_norm = np.linalg.norm(dir_vec)
-                if dir_norm > 1e-6:
-                    dir_vec = dir_vec / dir_norm
-                else:
-                    dir_vec = np.array([0.0, 0.0, 0.0])
-                continuous_action = np.array([
-                    dir_vec[0], dir_vec[1], dir_vec[2],
-                    float(np.clip(raw_action[3], 0.0, 1.0)),
-                ], dtype=np.float64)
-                world_action = env._body_to_world_action(
-                    continuous_action,
-                )
+                continuous_action = np.array(raw_action, dtype=np.float32).copy()
+                continuous_action[:3] = np.clip(continuous_action[:3], -1.0, 1.0)
+                continuous_action[3] = float(np.clip(continuous_action[3], 0.0, 1.0))
+
+                world_action = env._body_to_world_action(continuous_action)
                 sensor_data = env._step_action(world_action)
+
                 action_idx = _continuous_to_discrete(
-                    raw_action, controller.action_space,
+                    continuous_action, controller.action_space
                 )
             else:
                 action_idx = sac_trainer.get_action(

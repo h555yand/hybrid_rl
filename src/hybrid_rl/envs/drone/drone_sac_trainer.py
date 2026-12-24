@@ -579,10 +579,15 @@ class DroneSACTrainer:
         if self.action_mode == "continuous":
             from .drone_action_space_vel import DroneActionSpaceVel
             action_space = DroneActionSpaceVel()
-            self._bc_actions_continuous = np.array([
-                action_space.to_continuous(int(tr.action))
-                for tr in self.bc_data
-            ], dtype=np.float32)
+            bc_cont = []
+            for tr in self.bc_data:
+                a = action_space.to_continuous(int(tr.action)).astype(np.float32)
+                d = a[:3]
+                n = float(np.linalg.norm(d))
+                if n > 1e-6:
+                    a[:3] = d / n
+                bc_cont.append(a)
+            self._bc_actions_continuous = np.array(bc_cont, dtype=np.float32)
             bc_actions_for_buffer = self._bc_actions_continuous
             logger.info(
                 "BC continuous actions computed: %d",
@@ -659,6 +664,7 @@ class DroneSACTrainer:
             target_q = rewards + self.gamma * (1 - dones) * (
                 next_q - self.alpha * next_log_prob
             )
+            target_q = target_q.clamp(-100.0, 100.0)
 
         q1, q2 = self.critic(states, actions)
         critic_loss = (
@@ -703,6 +709,7 @@ class DroneSACTrainer:
             target_q = rewards + self.gamma * (1 - dones) * (
                 next_q - self.alpha * next_log_prob
             )
+            target_q = target_q.clamp(-100.0, 100.0)
 
         # Current Q for data actions
         q1_data, q2_data = self.critic(states, actions)
@@ -890,7 +897,8 @@ class DroneSACTrainer:
         actor_loss = 0.0
         alpha_loss = 0.0
         actor_active = self.total_updates >= actor_warmup
-        if actor_active:
+        actor_update_every = 10
+        if actor_active and (self.total_updates % actor_update_every == 0):
             actor_loss = self.update_actor_continuous(batch)
             alpha_loss = self.update_alpha_continuous(batch)
 
@@ -1303,9 +1311,7 @@ class DroneSACTrainer:
         with torch.no_grad():
             if self.action_mode == "continuous":
                 if eval_mode:
-                    action = self.actor.sample_eval(
-                        state_t, noise_scale=0.05,
-                    )
+                    action = self.actor.sample_eval(state_t, noise_scale=0.05)
                 else:
                     action, _ = self.actor.sample(state_t)
                 result = action[0].cpu().numpy()
