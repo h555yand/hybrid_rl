@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 import os
+import torch
 
 from drone.pybullet_drone_env import PyBulletDroneEnv
 from drone.drone_controller_vel import DroneControllerVel
@@ -30,7 +31,8 @@ from drone.drone_env_adapter import DroneEnvAdapter
 
 import pickle
 from drone.drone_bc_trainer import DroneBCTransition, DroneBCTrainer
-import torch
+from drone.drone_sac_trainer import DroneSACTrainer, RewardNormalizer
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -1386,8 +1388,6 @@ def train_sac(config: dict):
     Uses curriculum levels from config with promotion.
     BC lambda resets on promotion, actor warmup per level.
     """
-    from drone.drone_sac_trainer import DroneSACTrainer, RewardNormalizer
-    import torch
 
     log_cfg = config.get("logging", {})
     checkpoint_dir = Path(
@@ -1415,7 +1415,7 @@ def train_sac(config: dict):
     total_episodes = sac_cfg.get("total_episodes", 5000)
     promote_threshold = sac_cfg.get("promote_threshold", 0.7)
     promote_window = sac_cfg.get("promote_window", 50)
-
+    actor_update_every = sac_cfg.get("actor_update_every", 10)
     use_cql = sac_cfg.get("use_cql", True)
     cql_alpha = sac_cfg.get("cql_alpha", 0.5)
     eval_every = sac_cfg.get("eval_every", 100)
@@ -1510,6 +1510,7 @@ def train_sac(config: dict):
         lr_critic=sac_cfg.get("lr_critic", 3e-4),
         lr_alpha=sac_cfg.get("lr_alpha", 3e-4),
         tau=sac_cfg.get("tau", 0.001),
+        actor_update_every=sac_cfg.get("actor_update_every", 10),
     )
 
     logger.info(
@@ -1520,6 +1521,8 @@ def train_sac(config: dict):
     # ══════════════════════════════════════════════════
     # BC warm-start
     # ══════════════════════════════════════════════════
+    reward_normalizer = RewardNormalizer(clip=5.0)
+
     bc_model_dir = str(checkpoint_dir / "bc_model")
     bc_data_path = str(checkpoint_dir / "bc_model" / "bc_data.pkl")
 
@@ -1529,6 +1532,7 @@ def train_sac(config: dict):
             bc_data_path=bc_data_path,
             bc_lambda_init=sac_cfg.get("bc_lambda_init", 2.0),
             bc_lambda_min=sac_cfg.get("bc_lambda_min", 0.1),
+            reward_normalizer=reward_normalizer,
         )
     else:
         logger.warning(
@@ -1539,7 +1543,9 @@ def train_sac(config: dict):
     # ══════════════════════════════════════════════════
     # BC decay for initial phase
     # ══════════════════════════════════════════════════
-    est_steps_per_ep = sac_max_steps // 3
+    # initial, L0 easy so less est_steps_per_ep
+    est_steps_per_ep = int(sac_max_steps * 0.5)
+    # est_steps_per_ep = sac_max_steps
     est_updates_per_ep = est_steps_per_ep // update_every
     initial_active = max(total_episodes - actor_warmup_episodes, 1)
     est_actor_updates = max(
@@ -1571,7 +1577,6 @@ def train_sac(config: dict):
     # ══════════════════════════════════════════════════
     # Tracking
     # ══════════════════════════════════════════════════
-    reward_normalizer = RewardNormalizer(clip=5.0)
     np.random.seed(sac_seed)
 
     current_level = 0
@@ -1732,8 +1737,7 @@ def train_sac(config: dict):
             steps_since_update += 1
             if (
                 steps_since_update >= update_every
-                and trainer.buffer.online_size
-                >= trainer.batch_size
+                and trainer.buffer.online_size >= trainer.batch_size
             ):
                 actor_active = (ep >= actor_warmup_until)
                 trainer.update_step(
@@ -1743,8 +1747,8 @@ def train_sac(config: dict):
                         0 if actor_active else 999999
                     ),
                     online_ratio=0.5,
-                    bc_ratio=0.25,
-                    elite_ratio=0.25,
+                    bc_ratio=0.2,
+                    elite_ratio=0.3,
                 )
                 steps_since_update = 0
 
@@ -1991,24 +1995,34 @@ def train_sac(config: dict):
                 current_level += 1
                 promote_window_buf = []
 
-                # Fix 1: BC lambda reset
-                trainer.bc_lambda = max(
-                    trainer.bc_lambda,
-                    bc_lambda_on_promote,
-                )
+                # ─────────────────────────────────────────────
+                # Surface-like promote reset:
+                #  - hard reset bc_lambda to bc_lambda_on_promote
+                #  - recompute bc decay for remaining actor-updates
+                # ─────────────────────────────────────────────
 
-                # Fix 2: Actor warmup for new level
+                # Fix 1: BC lambda HARD reset (not max)
+                trainer.bc_lambda_init = bc_lambda_on_promote
+                trainer.bc_lambda = trainer.bc_lambda_init
+
+                # Fix 2: Actor warmup for new level (episodes)
                 actor_warmup_until = ep + actor_warmup_per_level
 
-                # Fix 3: BC decay recalculate
-                remaining = total_episodes - ep
-                est_remaining_updates = max(
-                    (remaining - actor_warmup_per_level)
-                    * (sac_max_steps // 3)
-                    // update_every // 10,
+                # Fix 3: BC decay recalculate (in actor-updates, not episodes)
+                remaining_eps = total_episodes - ep
+                active_eps = max(remaining_eps - actor_warmup_per_level, 1)
+
+                # estimate env-steps and update-steps per episode
+                est_steps_per_ep = int(sac_max_steps * 0.8)
+                est_updates_per_ep = max(est_steps_per_ep // update_every, 1)
+
+                # actor updates happen every actor_update_every updates
+                est_actor_updates_remaining = max(
+                    (active_eps * est_updates_per_ep) // max(actor_update_every, 1),
                     1,
                 )
-                trainer.setup_bc_decay(est_remaining_updates)
+
+                trainer.setup_bc_decay(est_actor_updates_remaining)
 
                 # Save per-level best for diagnostics
                 if best_state_dict is not None:
@@ -2031,17 +2045,11 @@ def train_sac(config: dict):
 
                 new_level = curriculum_levels[current_level]
                 logger.info(
-                    "🎓 SAC promoted to L%d:%s at ep %d "
-                    "(rate=%.3f, bc→%.3f, "
-                    "actor_warmup_until=%d, "
-                    "bc_decay for %d remaining eps, "
-                    "best_reset=0.0%%)",
-                    current_level,
-                    new_level.get("name", ""),
-                    ep, rate,
-                    trainer.bc_lambda,
-                    actor_warmup_until,
-                    remaining,
+                    f"🎓 SAC promoted to L{current_level}:{new_level.get('name', '')} at ep {ep} "
+                    f"(rate={rate:.3f}, bc→{trainer.bc_lambda:.3f}, "
+                    f"actor_warmup_until={actor_warmup_until}, "
+                    f"bc_decay for {remaining_eps} remaining eps, "
+                    f"best_reset=0.0%)"
                 )
                 # Flush logs
                 _flush_logs()

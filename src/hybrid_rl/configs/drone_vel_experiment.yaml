@@ -11,7 +11,7 @@ experiment:
     do_heur_eval: false
     do_train_bc: false
     do_train_sac: true
-    do_eval_sac: false
+    do_eval_sac: true
     do_adaptive: false
     do_sleep: false    # enable after adaptive
 
@@ -122,31 +122,32 @@ experiment:
       action_mode: continuous  # "discrete" | "continuous"
       action_dim: 4            # для continuous: [dx, dy, dz, speed]
       total_episodes: 500
-      promote_threshold: 0.8
+      promote_threshold: 0.7
       promote_window: 100
-      bc_lambda_init: 3.0
+      actor_update_every: 10
+      bc_lambda_init: 5.0
       bc_lambda_min: 0.5
-      bc_lambda_on_promote: 2.0
+      bc_lambda_on_promote: 5.0
       actor_warmup_episodes: 50
       actor_warmup_per_level: 50
-      buffer_capacity: 1000000
-      bc_buffer_capacity: 50000
-      elite_buffer_capacity: 100000
+      buffer_capacity: 10000000
+      bc_buffer_capacity: 2500000
+      elite_buffer_capacity: 2500000
       hidden_dim: 256
       batch_size: 256
       lr_actor: 0.00003
-      lr_critic: 0.0001
-      lr_alpha: 0.0001
+      lr_critic: 0.0003
+      lr_alpha: 0.0003
       gamma: 0.99
-      tau: 0.001
-      use_cql: false
-      cql_alpha: 0.0
+      tau: 0.005
+      use_cql: true
+      cql_alpha: 1.0
       eval_every: 100
       eval_episodes: 25
       update_every: 4
       save_every: 50
       print_every: 50
-      max_steps_per_episode: 4000
+      max_steps_per_episode: 6000
       # curriculum_levels: uses top-level curriculum_levels
 
     # ═══════════════════════════════════════════

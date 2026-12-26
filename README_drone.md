@@ -258,7 +258,7 @@ All directions are in **body frame** — "forward" always means the drone's nose
 
 ### Future: Continuous Actions (SAC)
 
-Following the parent project's progression, the discrete action space will be collapsed into continuous parameters for SAC training. The 8 directional actions become a single action with continuous angle and speed, mirroring the surface navigation's 8 tangential directions → continuous angle transformation.
+Following the parent project's progression, the discrete action space will be collapsed into continuous parameters for SAC training.
 
 ---
 

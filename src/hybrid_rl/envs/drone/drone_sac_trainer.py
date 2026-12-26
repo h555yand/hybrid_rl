@@ -380,6 +380,7 @@ class DroneSACTrainer:
         bc_buffer_capacity: int = 50_000,
         elite_buffer_capacity: int = 100_000,
         target_entropy_ratio: float = 0.5,
+        **kwargs
     ):
         self.state_dim = state_dim
         self.num_actions = num_actions
@@ -388,6 +389,7 @@ class DroneSACTrainer:
         self.gamma = gamma
         self.tau = tau
         self.batch_size = batch_size
+        self.actor_update_every = int(kwargs.get("actor_update_every", 10))
 
         # Networks — dispatch by mode
         if action_mode == "continuous":
@@ -494,7 +496,7 @@ class DroneSACTrainer:
         bc_actions = torch.FloatTensor(self._bc_actions_continuous)
         
         n = len(bc_states)
-        batch_size = min(512, n)
+        batch_size = min(1024, n)
         
         for step in range(num_steps):
             idx = np.random.randint(0, n, batch_size)
@@ -531,6 +533,7 @@ class DroneSACTrainer:
         bc_data_path: str,
         bc_lambda_init: float = 5.0,
         bc_lambda_min: float = 0.5,
+        reward_normalizer: RewardNormalizer = None
     ):
         """Load BC actor weights, normalization, and data.
 
@@ -613,12 +616,18 @@ class DroneSACTrainer:
                 bc_dones[i] = 1.0
 
         # Normalize BC rewards
-        bc_rewards = np.array(
-            [tr.reward for tr in self.bc_data],
-            dtype=np.float32,
-        )
-        bc_rewards = np.clip(bc_rewards, -10.0, 10.0)
+        bc_rewards = np.array([tr.reward for tr in self.bc_data], dtype=np.float32)
 
+        if reward_normalizer is not None:
+            # Use same normalization as online
+            bc_rewards = np.array(
+                [reward_normalizer.normalize(float(r)) for r in bc_rewards],
+                dtype=np.float32,
+            )
+        else:
+            # Fallback: at least clip
+            bc_rewards = np.clip(bc_rewards, -10.0, 10.0).astype(np.float32)
+            
         # Load into buffer (single call)
         self.buffer.load_bc(
             states=self._bc_states_norm,
@@ -630,7 +639,7 @@ class DroneSACTrainer:
 
         # Pre-train continuous head on BC data
         if self.action_mode == "continuous" and self._bc_actions_continuous is not None:
-            self._pretrain_continuous_head(num_steps=5000)
+            self._pretrain_continuous_head(num_steps=20000)
 
         logger.info(
             "BC loaded: %d transitions, actor weights, "
@@ -648,39 +657,53 @@ class DroneSACTrainer:
     ) -> float:
         states = torch.FloatTensor(batch["states"])
         actions = torch.FloatTensor(batch["actions"])
-        rewards = torch.FloatTensor(
-            batch["rewards"],
-        ).clamp(-10, 10)
+        rewards = torch.FloatTensor(batch["rewards"]).clamp(-10, 10)
         next_states = torch.FloatTensor(batch["next_states"])
         dones = torch.FloatTensor(batch["dones"])
 
         with torch.no_grad():
-            next_action, next_log_prob = self.actor.sample(
-                next_states,
-            )
-            next_q = self.critic_target.min_q(
-                next_states, next_action,
-            )
+            next_action, next_log_prob = self.actor.sample(next_states)
+            next_q = self.critic_target.min_q(next_states, next_action)
             target_q = rewards + self.gamma * (1 - dones) * (
                 next_q - self.alpha * next_log_prob
             )
             target_q = target_q.clamp(-100.0, 100.0)
 
         q1, q2 = self.critic(states, actions)
-        critic_loss = (
-            F.mse_loss(q1, target_q)
-            + F.mse_loss(q2, target_q)
-        )
+        critic_loss = F.mse_loss(q1, target_q) + F.mse_loss(q2, target_q)
 
         self.critic_optimizer.zero_grad()
         critic_loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            self.critic.parameters(), 1.0,
-        )
+        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
         self.critic_optimizer.step()
 
-        self._critic_losses.append(critic_loss.item())
-        return critic_loss.item()
+        # ─────────────────────────────
+        # Diagnostics (TD only)
+        # ─────────────────────────────
+        with torch.no_grad():
+            self._last_td_loss = float(critic_loss.item())
+            self._last_cql_penalty = 0.0
+            self._last_critic_loss = float(critic_loss.item())
+
+            self._last_target_q_stats = {
+                "mean": float(target_q.mean().item()),
+                "std": float(target_q.std().item()),
+                "min": float(target_q.min().item()),
+                "max": float(target_q.max().item()),
+            }
+            self._last_q_data_stats = {
+                "q1_mean": float(q1.mean().item()),
+                "q2_mean": float(q2.mean().item()),
+                "q_min": float(torch.min(q1, q2).mean().item()),
+            }
+
+            # action manifold check (data)
+            self._last_action_norm_data = float(
+                actions[:, :3].norm(dim=-1).mean().item()
+            )
+
+        self._critic_losses.append(float(critic_loss.item()))
+        return float(critic_loss.item())
 
     def update_critic_cql_continuous(
         self,
@@ -688,102 +711,108 @@ class DroneSACTrainer:
         cql_alpha: float = 1.0,
         num_cql_samples: int = 10,
     ) -> float:
-        """Continuous CQL: sample random actions for penalty."""
+        """Continuous CQL: TD loss + conservative penalty."""
         states = torch.FloatTensor(batch["states"])
         actions = torch.FloatTensor(batch["actions"])
-        rewards = torch.FloatTensor(
-            batch["rewards"],
-        ).clamp(-10, 10)
+        rewards = torch.FloatTensor(batch["rewards"]).clamp(-10, 10)
         next_states = torch.FloatTensor(batch["next_states"])
         dones = torch.FloatTensor(batch["dones"])
-        batch_size = states.shape[0]
+        batch_size = int(states.shape[0])
 
-        # TD target
+        # ── TD target ──
         with torch.no_grad():
-            next_action, next_log_prob = self.actor.sample(
-                next_states,
-            )
-            next_q = self.critic_target.min_q(
-                next_states, next_action,
-            )
+            next_action, next_log_prob = self.actor.sample(next_states)
+            next_q = self.critic_target.min_q(next_states, next_action)
             target_q = rewards + self.gamma * (1 - dones) * (
                 next_q - self.alpha * next_log_prob
             )
             target_q = target_q.clamp(-100.0, 100.0)
 
-        # Current Q for data actions
+        # Q for data actions
         q1_data, q2_data = self.critic(states, actions)
-        td_loss = (
-            F.mse_loss(q1_data, target_q)
-            + F.mse_loss(q2_data, target_q)
-        )
+        td_loss = F.mse_loss(q1_data, target_q) + F.mse_loss(q2_data, target_q)
 
-        # CQL penalty: Q for random actions should be lower
-        # Sample random actions
-        random_actions = torch.rand(
-            batch_size, num_cql_samples, self.action_dim,
-        )
-        # Scale: direction [-1,1], speed [0,1]
-        random_actions[:, :, :3] = (
-            random_actions[:, :, :3] * 2 - 1
-        )
+        # ── CQL penalty ──
+        # Random actions: match manifold (unit-dir + speed in [0,1])
+        random_actions = torch.rand(batch_size, num_cql_samples, self.action_dim)
+        random_actions[:, :, :3] = random_actions[:, :, :3] * 2 - 1
 
-        # Also sample from current policy
+        # normalize random direction to unit
+        d = random_actions[:, :, :3]
+        d_norm = torch.norm(d, dim=-1, keepdim=True).clamp(min=1e-6)
+        random_actions[:, :, :3] = d / d_norm
+        # speed already in [0,1]
+
+        # Policy actions (already unit-dir if actor.sample() normalizes)
         with torch.no_grad():
-            policy_actions = torch.stack([
-                self.actor.sample(states)[0]
-                for _ in range(num_cql_samples)
-            ], dim=1)
+            policy_actions = torch.stack(
+                [self.actor.sample(states)[0] for _ in range(num_cql_samples)],
+                dim=1,
+            )
 
-        # Q for random actions: (batch, num_samples)
-        states_rep = states.unsqueeze(1).expand(
-            -1, num_cql_samples, -1,
-        ).reshape(-1, self.state_dim)
+        # Flatten for critic eval
+        states_rep = states.unsqueeze(1).expand(-1, num_cql_samples, -1).reshape(
+            -1, self.state_dim
+        )
 
-        random_flat = random_actions.reshape(
-            -1, self.action_dim,
-        )
-        q1_rand, q2_rand = self.critic(
-            states_rep, random_flat,
-        )
+        random_flat = random_actions.reshape(-1, self.action_dim)
+        q1_rand, q2_rand = self.critic(states_rep, random_flat)
         q1_rand = q1_rand.reshape(batch_size, num_cql_samples)
         q2_rand = q2_rand.reshape(batch_size, num_cql_samples)
 
-        policy_flat = policy_actions.reshape(
-            -1, self.action_dim,
-        )
-        q1_policy, q2_policy = self.critic(
-            states_rep, policy_flat,
-        )
-        q1_policy = q1_policy.reshape(
-            batch_size, num_cql_samples,
-        )
-        q2_policy = q2_policy.reshape(
-            batch_size, num_cql_samples,
-        )
+        policy_flat = policy_actions.reshape(-1, self.action_dim)
+        q1_policy, q2_policy = self.critic(states_rep, policy_flat)
+        q1_policy = q1_policy.reshape(batch_size, num_cql_samples)
+        q2_policy = q2_policy.reshape(batch_size, num_cql_samples)
 
-        # CQL: logsumexp over random + policy, minus data Q
         q1_cat = torch.cat([q1_rand, q1_policy], dim=1)
         q2_cat = torch.cat([q2_rand, q2_policy], dim=1)
 
         cql_penalty = (
-            torch.logsumexp(q1_cat, dim=1).mean()
-            - q1_data.mean()
-            + torch.logsumexp(q2_cat, dim=1).mean()
-            - q2_data.mean()
+            torch.logsumexp(q1_cat, dim=1).mean() - q1_data.mean()
+            + torch.logsumexp(q2_cat, dim=1).mean() - q2_data.mean()
         )
 
-        critic_loss = td_loss + cql_alpha * cql_penalty
+        critic_loss = td_loss + float(cql_alpha) * cql_penalty
 
         self.critic_optimizer.zero_grad()
         critic_loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            self.critic.parameters(), 1.0,
-        )
+        torch.nn.utils.clip_grad_norm_(self.critic.parameters(), 1.0)
         self.critic_optimizer.step()
 
-        self._critic_losses.append(critic_loss.item())
-        return critic_loss.item()
+        # ─────────────────────────────
+        # Diagnostics (TD + CQL)
+        # ─────────────────────────────
+        with torch.no_grad():
+            self._last_td_loss = float(td_loss.item())
+            self._last_cql_penalty = float(cql_penalty.item())
+            self._last_critic_loss = float(critic_loss.item())
+
+            self._last_target_q_stats = {
+                "mean": float(target_q.mean().item()),
+                "std": float(target_q.std().item()),
+                "min": float(target_q.min().item()),
+                "max": float(target_q.max().item()),
+            }
+            self._last_q_data_stats = {
+                "q1_mean": float(q1_data.mean().item()),
+                "q2_mean": float(q2_data.mean().item()),
+                "q_min": float(torch.min(q1_data, q2_data).mean().item()),
+            }
+
+            # manifold checks
+            self._last_action_norm_data = float(
+                actions[:, :3].norm(dim=-1).mean().item()
+            )
+            self._last_action_norm_random = float(
+                random_actions[:, :, :3].norm(dim=-1).mean().item()
+            )
+            self._last_action_norm_policy = float(
+                policy_actions[:, :, :3].norm(dim=-1).mean().item()
+            )
+
+        self._critic_losses.append(float(critic_loss.item()))
+        return float(critic_loss.item())
 
     # ══════════════════════════════════════════════════
     # CONTINUOUS ACTOR UPDATE
@@ -797,50 +826,54 @@ class DroneSACTrainer:
         action, log_prob = self.actor.sample(states)
         q_value = self.critic.min_q(states, action)
 
-        actor_loss = (
-            self.alpha * log_prob - q_value
-        ).mean()
+        # SAC part
+        sac_loss = (self.alpha * log_prob - q_value).mean()
 
-        # BC regularization (MSE to continuous targets)
+        # BC part (continuous MSE)
+        bc_loss = torch.tensor(0.0)
         if (
             self.bc_lambda > 0.01
             and self._bc_actions_continuous is not None
             and len(self._bc_actions_continuous) > 0
         ):
-            bc_batch_size = min(
-                64, len(self._bc_actions_continuous),
-            )
-            bc_idx = np.random.randint(
-                0, len(self._bc_actions_continuous),
-                bc_batch_size,
-            )
-            bc_states = torch.FloatTensor(
-                self._bc_states_norm[bc_idx],
-            )
-            bc_actions = torch.FloatTensor(
-                self._bc_actions_continuous[bc_idx],
-            )
+            bc_batch_size = min(256, len(self._bc_actions_continuous))
+            bc_idx = np.random.randint(0, len(self._bc_actions_continuous), bc_batch_size)
+
+            bc_states = torch.FloatTensor(self._bc_states_norm[bc_idx])
+            bc_actions = torch.FloatTensor(self._bc_actions_continuous[bc_idx])
 
             predicted = self.actor.get_deterministic(bc_states)
-            bc_loss = F.mse_loss(predicted, bc_actions)
-            actor_loss = actor_loss + self.bc_lambda * bc_loss
 
-        # BC lambda decay
+            # If later needed, you can downweight speed:
+            speed_weight = 1.0
+            dir_loss = F.mse_loss(predicted[:, :3], bc_actions[:, :3])
+            spd_loss = F.mse_loss(predicted[:, 3:], bc_actions[:, 3:])
+            bc_loss = dir_loss + speed_weight * spd_loss
+
+        actor_loss = sac_loss + self.bc_lambda * bc_loss
+
+        # BC lambda decay (only when actor update happens)
         if self.bc_lambda > self.bc_lambda_min:
-            self.bc_lambda = max(
-                self.bc_lambda * self.bc_lambda_decay,
-                self.bc_lambda_min,
-            )
+            self.bc_lambda = max(self.bc_lambda * self.bc_lambda_decay, self.bc_lambda_min)
 
         self.actor_optimizer.zero_grad()
         actor_loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            self.actor.parameters(), 0.5,
-        )
+        torch.nn.utils.clip_grad_norm_(self.actor.parameters(), 0.5)
         self.actor_optimizer.step()
 
-        self._actor_losses.append(actor_loss.item())
-        return actor_loss.item()
+        # ─────────────────────────────
+        # Diagnostics
+        # ─────────────────────────────
+        with torch.no_grad():
+            self._last_actor_sac_loss = float(sac_loss.item())
+            self._last_actor_bc_loss = float(bc_loss.item()) if hasattr(bc_loss, "item") else float(bc_loss)
+            self._last_actor_loss = float(actor_loss.item())
+            self._last_log_prob_mean = float(log_prob.mean().item())
+            self._last_q_pi_mean = float(q_value.mean().item())
+            self._last_action_norm_pi = float(action[:, :3].norm(dim=-1).mean().item())
+
+        self._actor_losses.append(float(actor_loss.item()))
+        return float(actor_loss.item())
 
     # ══════════════════════════════════════════════════
     # CONTINUOUS ALPHA UPDATE
@@ -880,12 +913,21 @@ class DroneSACTrainer:
         use_cql: bool = False,
         cql_alpha: float = 1.0,
         actor_warmup: int = 500,
+        online_ratio: float = 0.6,
+        bc_ratio: float = 0.2,
+        elite_ratio: float = 0.2,
         **kwargs,
     ) -> Dict[str, float]:
+        # Need SOME online to exist to avoid empty sampling
         if self.buffer.online_size < self.batch_size:
             return {}
 
-        batch = self.buffer.sample(self.batch_size)
+        batch = self.buffer.sample_balanced(
+            self.batch_size,
+            online_ratio=online_ratio,
+            bc_ratio=bc_ratio,
+            elite_ratio=elite_ratio,
+        )
 
         if use_cql:
             critic_loss = self.update_critic_cql_continuous(
@@ -897,8 +939,7 @@ class DroneSACTrainer:
         actor_loss = 0.0
         alpha_loss = 0.0
         actor_active = self.total_updates >= actor_warmup
-        actor_update_every = 10
-        if actor_active and (self.total_updates % actor_update_every == 0):
+        if actor_active and (self.total_updates % self.actor_update_every == 0):
             actor_loss = self.update_actor_continuous(batch)
             alpha_loss = self.update_alpha_continuous(batch)
 
@@ -1088,7 +1129,7 @@ class DroneSACTrainer:
             and self.bc_data is not None
             and len(self.bc_data) > 0
         ):
-            bc_batch_size = min(64, len(self.bc_data))
+            bc_batch_size = min(256, len(self.bc_data))
             bc_indices = np.random.randint(
                 0, len(self.bc_data), bc_batch_size,
             )
@@ -1474,22 +1515,65 @@ class DroneSACTrainer:
         return trainer
 
     def get_stats(self) -> Dict[str, Any]:
+        # Helpers
+        def _r(x, nd=4):
+            try:
+                return round(float(x), nd)
+            except Exception:
+                return x
+
+        diag = {
+            # Critic diagnostics (last step)
+            "critic_loss_last": _r(getattr(self, "_last_critic_loss", 0.0)),
+            "td_loss_last": _r(getattr(self, "_last_td_loss", 0.0)),
+            "cql_penalty_last": _r(getattr(self, "_last_cql_penalty", 0.0)),
+
+            # Target Q stats
+            "target_q_last": getattr(self, "_last_target_q_stats", None),
+            "q_data_last": getattr(self, "_last_q_data_stats", None),
+
+            # Actor diagnostics (last actor update)
+            "actor_loss_last": _r(getattr(self, "_last_actor_loss", 0.0)),
+            "actor_sac_loss_last": _r(getattr(self, "_last_actor_sac_loss", 0.0)),
+            "actor_bc_loss_last": _r(getattr(self, "_last_actor_bc_loss", 0.0)),
+            "log_prob_mean_last": _r(getattr(self, "_last_log_prob_mean", 0.0)),
+            "q_pi_mean_last": _r(getattr(self, "_last_q_pi_mean", 0.0)),
+
+            # Action manifold checks (direction norms)
+            "action_norm_data_last": _r(getattr(self, "_last_action_norm_data", 0.0)),
+            "action_norm_pi_last": _r(getattr(self, "_last_action_norm_pi", 0.0)),
+            "action_norm_random_last": _r(getattr(self, "_last_action_norm_random", 0.0)),
+            "action_norm_policy_last": _r(getattr(self, "_last_action_norm_policy", 0.0)),
+        }
+
+        # Clean up target_q stats rounding (optional)
+        tq = diag.get("target_q_last")
+        if isinstance(tq, dict):
+            diag["target_q_last"] = {k: _r(v, 4) for k, v in tq.items()}
+        qd = diag.get("q_data_last")
+        if isinstance(qd, dict):
+            diag["q_data_last"] = {k: _r(v, 4) for k, v in qd.items()}
+
         return {
             "total_updates": self.total_updates,
             "alpha": round(self.alpha, 4),
             "bc_lambda": round(self.bc_lambda, 4),
+            "bc_lambda_init": round(self.bc_lambda_init, 4),
+            "bc_lambda_min": round(self.bc_lambda_min, 4),
+            "bc_lambda_decay": round(self.bc_lambda_decay, 10),
             "action_mode": self.action_mode,
+            "actor_update_every": int(getattr(self, "actor_update_every", 0)),
+
             "buffer": self.buffer.get_stats(),
-            "bc_data_size": (
-                len(self.bc_data) if self.bc_data else 0
-            ),
+            "bc_data_size": (len(self.bc_data) if self.bc_data else 0),
+
             "critic_loss_mean": round(
-                float(np.mean(self._critic_losses))
-                if self._critic_losses else 0, 4,
+                float(np.mean(self._critic_losses)) if self._critic_losses else 0.0, 4
             ),
             "actor_loss_mean": round(
-                float(np.mean(self._actor_losses))
-                if self._actor_losses else 0, 4,
+                float(np.mean(self._actor_losses)) if self._actor_losses else 0.0, 4
             ),
+
+            "diag": diag,
         }
         
